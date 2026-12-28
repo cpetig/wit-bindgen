@@ -25,6 +25,8 @@ pub(super) struct FunctionBindgen<'a, 'b> {
     pub handle_decls: Vec<String>,
     always_owned: bool,
     return_self: Option<ChainingMode>,
+    /// call the glue code of the `shared_memory` option instead of the trait
+    pub shared_memory: bool,
 }
 
 pub const POINTER_SIZE_EXPRESSION: &str = "::core::mem::size_of::<*const u8>()";
@@ -51,6 +53,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             handle_decls: Vec::new(),
             always_owned,
             return_self,
+            shared_memory: false,
         }
     }
 
@@ -1141,6 +1144,11 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 }
                 self.push_str(&prev_src);
                 let constructor_type = match &func.kind {
+                    _ if self.shared_memory => {
+                        let name = crate::shared_memory::wire_name(func);
+                        self.push_str(&format!("{name}::<T_>"));
+                        None
+                    }
                     FunctionKind::Freestanding
                     | FunctionKind::AsyncFreestanding
                     | FunctionKind::Getter

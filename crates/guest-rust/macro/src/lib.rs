@@ -212,6 +212,12 @@ impl Parse for Config {
                         sync_configured = true;
                         opts.async_ = val;
                     }
+                    Opt::SharedMemory(list) => {
+                        opts.shared_memory = list.iter().map(|i| i.value()).collect();
+                    }
+                    Opt::SharedMemoryPath(path) => {
+                        opts.shared_memory_path = Some(path.value());
+                    }
                     Opt::LinkName(name) => {
                         if opts.link_name.is_some() {
                             return Err(Error::new(name.span(), "cannot specify second link_name"));
@@ -442,6 +448,8 @@ mod kw {
     syn::custom_keyword!(imports);
     syn::custom_keyword!(debug);
     syn::custom_keyword!(link_name);
+    syn::custom_keyword!(shared_memory);
+    syn::custom_keyword!(shared_memory_path);
     syn::custom_keyword!(chainable_methods);
     syn::custom_keyword!(sync);
     syn::custom_keyword!(merge_structurally_equal_types);
@@ -529,6 +537,8 @@ enum Opt {
     Symmetric(syn::LitBool),
     InvertDirection(syn::LitBool),
     LinkName(syn::LitStr),
+    SharedMemory(Vec<syn::LitStr>),
+    SharedMemoryPath(syn::LitStr),
     Sync(AsyncFilterSet, Span),
     Debug(syn::LitStr),
     ChainableMethods(ChainableMethodFilterSet, Span),
@@ -755,6 +765,17 @@ impl Parse for Opt {
                 }
             }
             Ok(Opt::Sync(set, span))
+        } else if l.peek(kw::shared_memory) {
+            input.parse::<kw::shared_memory>()?;
+            input.parse::<Token![:]>()?;
+            let contents;
+            syn::bracketed!(contents in input);
+            let list = Punctuated::<_, Token![,]>::parse_terminated(&contents)?;
+            Ok(Opt::SharedMemory(list.into_iter().collect()))
+        } else if l.peek(kw::shared_memory_path) {
+            input.parse::<kw::shared_memory_path>()?;
+            input.parse::<Token![:]>()?;
+            Ok(Opt::SharedMemoryPath(input.parse()?))
         } else if l.peek(kw::link_name) {
             input.parse::<kw::link_name>()?;
             input.parse::<Token![:]>()?;

@@ -17,6 +17,7 @@ use wit_bindgen_core::{
 
 mod bindgen;
 mod interface;
+mod shared_memory;
 
 struct InterfaceName {
     /// True when this interface name has been remapped through the use of `with` in the `bindgen!`
@@ -66,6 +67,10 @@ pub struct RustWasm {
 
     future_payloads: IndexMap<Option<Type>, String>,
     stream_payloads: IndexMap<Option<Type>, String>,
+
+    // state of the `shared_memory` option, its error is reported by `preprocess`
+    shared_memory: Option<shared_memory::SharedMemory>,
+    shared_memory_error: Option<anyhow::Error>,
 }
 
 #[derive(Default)]
@@ -362,6 +367,35 @@ pub struct Opts {
     /// Include function hash in linker symbol (for symmetric)
     #[cfg_attr(feature = "clap", arg(long))]
     pub hash_in_symbol: bool,
+
+    /// Pass lists and strings of the selected functions in shared memory
+    /// blocks with a flat (relative pointer) layout, instead of copying them
+    /// into dynamically allocated memory of the receiver.
+    ///
+    /// Each value is one of
+    ///
+    /// - `all` - every interface of the world
+    /// - `foo:bar/baz` - all functions of this interface
+    /// - `foo:bar/baz#func` - only this function
+    ///
+    /// The caller lends a buffer for the result, and the callee is free to
+    /// return a different block.
+    ///
+    /// This changes the component level type of these functions, so both sides
+    /// need to select the same ones. The WIT package `test:shm` has to be
+    /// among the dependencies, and the generated code uses the crate
+    /// `wasm-shm` (see `shared_memory_path`).
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_name = "FILTER", value_delimiter = ',')
+    )]
+    pub shared_memory: Vec<String>,
+
+    /// The path to the runtime crate for `shared_memory`, valid in any module.
+    ///
+    /// This defaults to `wasm_shm`.
+    #[cfg_attr(feature = "clap", arg(long, value_name = "PATH"))]
+    pub shared_memory_path: Option<String>,
 
     /// Find all structurally equal types and only generate one type definition
     /// for each equivalence class.
@@ -1303,6 +1337,16 @@ impl WorldGenerator for RustWasm {
                 "//   * disable_custom_section_link_helpers"
             );
         }
+        if let Some(error) = self.shared_memory_error.take() {
+            return Err(error);
+        }
+        if !self.opts.shared_memory.is_empty() {
+            uwriteln!(
+                self.src_preamble,
+                "//   * shared_memory: {:?}",
+                self.opts.shared_memory
+            );
+        }
         for opt in self.opts.async_.debug_opts() {
             uwriteln!(self.src_preamble, "//   * sync: {opt}");
         }
@@ -1597,6 +1641,7 @@ impl WorldGenerator for RustWasm {
         self.emit_modules(imports);
         let exports = mem::take(&mut self.export_modules);
         self.emit_modules(exports);
+        self.finish_shared_memory();
 
         self.finish_runtime_module();
         self.finish_export_macro(resolve, world);
@@ -1732,6 +1777,7 @@ impl WorldGenerator for RustWasm {
         if self.opts.invert_direction {
             resolve.invert_direction(*world);
         }
+        self.shared_memory_error = shared_memory::apply(self, resolve, *world).err();
         if self.opts.symmetric {
             let world = &resolve.worlds[*world];
             let exports: HashMap<&WorldKey, &WorldItem> = world.exports.iter().collect();
@@ -1909,6 +1955,8 @@ struct FnSig {
     generics: Option<String>,
     self_arg: Option<String>,
     self_is_first_param: bool,
+    /// use this instead of the name of the function
+    name: Option<String>,
 }
 
 impl FnSig {

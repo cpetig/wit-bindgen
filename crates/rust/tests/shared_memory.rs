@@ -1,0 +1,124 @@
+//! The `shared_memory` option: signatures and error messages. Compiling and running the
+//! generated code needs a host providing `test:shm/exchange`.
+
+use wit_bindgen_core::{Files, WorldGenerator, wit_parser::Resolve};
+
+const SHM: &str = "
+    package test:shm;
+    interface exchange {
+        resource memory-block { constructor(size: u32); }
+        variant returned { in-place, other(memory-block), overflow(u32) }
+    }
+";
+
+fn generate_with(shm: &str, wit: &str, filter: &str) -> Result<String, String> {
+    let mut resolve = Resolve::default();
+    if !shm.is_empty() {
+        resolve.push_str("shm.wit", shm).unwrap();
+    }
+    let pkg = resolve.push_str("test.wit", wit).unwrap();
+    let mut world = resolve.select_world(&[pkg], Some("w")).unwrap();
+    let mut generator = wit_bindgen_rust::Opts {
+        shared_memory: vec![filter.to_string()],
+        generate_all: true,
+        format: true,
+        stubs: true,
+        ..Default::default()
+    }
+    .build();
+    let mut files = Files::default();
+    generator.apply_resolve_options(&mut resolve, &mut world);
+    generator
+        .generate(&mut resolve, world, &mut files)
+        .map_err(|e| format!("{e:#}"))?;
+    let (_, contents) = files.iter().next().unwrap();
+    Ok(String::from_utf8(contents.to_vec()).unwrap())
+}
+
+fn generate(body: &str, filter: &str) -> Result<String, String> {
+    generate_with(SHM, &format!("package a:b@1.0.0; {body}"), filter)
+}
+
+fn function(signature: &str) -> Result<String, String> {
+    generate(
+        &format!(
+            "interface i {{ resource r; enum e {{ x }} f: {signature}; }}
+             world w {{ import i; export i; }}"
+        ),
+        "all",
+    )
+}
+
+#[test]
+fn import_and_export() {
+    let src = function("func(l: list<u8>, n: u32) -> string").unwrap();
+    let src = src.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in [
+        "pub fn f( l: &wasm_shm::Block<wasm_shm::flat::Vec<u8, u32>>, n: u32, \
+         result_buffer: &mut wasm_shm::Buffer, )",
+        "fn f( l: wasm_shm::Input<'_, wasm_shm::flat::Vec<u8, u32>>, n: u32, \
+         result_buffer: wasm_shm::Output<'_, wasm_shm::flat::String<u32>>, )",
+        "use wasm_shm as __with_name0;",
+    ] {
+        assert!(src.contains(expected), "`{expected}` not found in {src}");
+    }
+}
+
+#[test]
+fn functions_without_lists_are_unchanged() {
+    let src = function("func(n: u32, r: borrow<r>) -> option<u32>").unwrap();
+    assert!(!src.contains("wasm_shm"), "{src}");
+}
+
+#[test]
+fn selecting() {
+    let wit = "interface i { f: func(s: string); g: func(s: string); } world w { import i; }";
+    let src = generate(wit, "a:b/i@1.0.0#f").unwrap();
+    assert!(src.contains("__shared_memory_f"));
+    assert!(!src.contains("__shared_memory_g"));
+    let src = generate(wit, "a:b/i@1.0.0").unwrap();
+    assert!(src.contains("__shared_memory_g"));
+    let error = generate(wit, "a:b/i@1.0.0#h").unwrap_err();
+    assert!(error.contains("unused `shared_memory` selector"), "{error}");
+    let error = generate("world w { import f: func(s: string); }", "all").unwrap_err();
+    assert!(error.contains("directly inside of a world"), "{error}");
+}
+
+#[test]
+fn inline_interface() {
+    let wit = "world w {
+        import i: interface { record len { len: string } f: func(l: list<len>); }
+    }";
+    let src = generate(wit, "i").unwrap();
+    assert!(src.contains("flat_types::i::Len"), "{src}");
+    // doesn't collide with the inherent method of flat::View
+    assert!(src.contains("fn len_(&self)"), "{src}");
+}
+
+#[test]
+fn unsupported() {
+    for (signature, expected) in [
+        ("func(l: list<own<r>>)", "`own` inside of shared memory"),
+        (
+            "func() -> stream<string>",
+            "`stream` inside of shared memory",
+        ),
+        ("func(l: list<tuple<u8, u8>>)", "`tuple` has no flat"),
+        ("func(l: list<e>)", "`enum` has no flat"),
+    ] {
+        let error = function(signature).unwrap_err();
+        assert!(error.contains(expected), "{signature}: {error}");
+        assert!(error.contains("a:b/i@1.0.0#f"), "{signature}: {error}");
+    }
+    let constructor =
+        "interface i { resource r { constructor(s: string); } } world w { import i; }";
+    let error = generate(constructor, "all").unwrap_err();
+    assert!(error.contains("constructors"), "{error}");
+}
+
+#[test]
+fn missing_exchange() {
+    let wit = "package a:b; interface i { f: func(s: string); } world w { import i; }";
+    let error = generate_with("", wit, "all").unwrap_err();
+    assert!(error.contains("test:shm/exchange"), "{error}");
+}

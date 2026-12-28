@@ -1,4 +1,5 @@
 use crate::bindgen::{FunctionBindgen, POINTER_SIZE_EXPRESSION};
+use crate::shared_memory;
 use crate::{
     ConstructorReturnType, FnSig, Identifier, InterfaceName, Ownership, RuntimeItem, RustFlagsRepr,
     RustWasm, TypeGeneration, classify_constructor_return_type, full_wit_type_name, int_repr,
@@ -187,7 +188,7 @@ impl<'i> InterfaceGenerator<'i> {
                     .should_return_self(self.resolve, interface.map(|p| p.1), func, false);
 
             sig.update_for_func(&func, should_return_self);
-            self.print_signature(func, true, &sig, should_return_self);
+            self.print_export_signature(func, interface.map(|p| p.1), &sig, should_return_self);
             self.src.push_str(";\n");
             let trait_method = mem::replace(&mut self.src, prev);
             methods.push(trait_method);
@@ -888,6 +889,11 @@ pub mod vtable{ordinal} {{
             uwriteln!(self.src, "impl {name} {{");
             sig.update_for_func(&func, should_return_self);
         }
+        if let Some(typed) = self.r#gen.typed_function(self.resolve, interface, func) {
+            self.print_shared_memory_import(func, &typed, &sig);
+            sig.private = true;
+            sig.name = Some(shared_memory::wire_name(func));
+        }
         self.src.push_str("#[allow(unused_unsafe, clippy::all)]\n");
         let params = self.print_signature(func, async_, &sig, should_return_self);
         self.src.push_str("{\n");
@@ -1291,6 +1297,16 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
 
         self.generate_payloads("[export]", func, interface);
 
+        let shared_memory = self.r#gen.typed_function(self.resolve, interface, func);
+        if let Some(typed) = &shared_memory {
+            let mut sig = FnSig {
+                async_,
+                ..Default::default()
+            };
+            sig.update_for_func(func, None);
+            self.print_shared_memory_glue(func, typed, trait_name, &sig);
+        }
+
         uwrite!(
             self.src,
             "\
@@ -1319,6 +1335,7 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
         }
 
         let mut f = FunctionBindgen::new(self, params, self.wasm_import_module, false, None);
+        f.shared_memory = shared_memory.is_some();
         let variant = if async_ {
             AbiVariant::GuestExportAsync
         } else {
@@ -1637,14 +1654,14 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
 
             sig.update_for_func(&func, should_return_self);
             self.src.push_str("#[allow(unused_variables)]\n");
-            self.print_signature(func, true, &sig, should_return_self);
+            self.print_export_signature(func, interface.map(|p| p.1), &sig, should_return_self);
             self.src.push_str("{ unreachable!() }\n");
         }
 
         self.src.push_str("}\n");
     }
 
-    fn rustdoc(&mut self, docs: &Docs) {
+    pub(crate) fn rustdoc(&mut self, docs: &Docs) {
         let docs = match &docs.contents {
             Some(docs) => docs,
             None => return,
@@ -1693,6 +1710,34 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
         //         self.push_str("\n");
         //     }
         // }
+    }
+
+    /// Signature of a method of the `Guest` trait
+    fn print_export_signature(
+        &mut self,
+        func: &Function,
+        interface: Option<&WorldKey>,
+        sig: &FnSig,
+        should_return_self: Option<ChainingMode>,
+    ) {
+        match self.r#gen.typed_function(self.resolve, interface, func) {
+            Some(typed) => self.print_shared_memory_export(func, &typed, sig),
+            None => {
+                self.print_signature(func, true, sig, should_return_self);
+            }
+        }
+    }
+
+    /// Type of a parameter which isn't affected by the `shared_memory` option, this has to
+    /// match `print_docs_and_params`
+    pub(crate) fn print_param_type(&mut self, ty: &Type, owned: bool) {
+        let style = match self.r#gen.opts.ownership {
+            _ if owned => TypeOwnershipStyle::Owned,
+            Ownership::Owning => TypeOwnershipStyle::OnlyTopBorrowed,
+            Ownership::Borrowing { .. } => TypeOwnershipStyle::Borrowed,
+        };
+        let mode = self.type_mode_for(ty, style, "'_");
+        self.print_ty(ty, mode);
     }
 
     fn print_signature(
@@ -1758,7 +1803,10 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
             | FunctionKind::StaticSetter(_) => format!("set-{}", func.item_name()),
             _ => func.item_name().to_owned(),
         };
-        self.push_str(&to_rust_ident(&func_name));
+        match &sig.name {
+            Some(name) => self.push_str(name),
+            None => self.push_str(&to_rust_ident(&func_name)),
+        }
         if let Some(generics) = &sig.generics {
             self.push_str(generics);
         }
@@ -1847,7 +1895,7 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
         params
     }
 
-    fn print_result_type(&mut self, result: &Option<Type>) {
+    pub(crate) fn print_result_type(&mut self, result: &Option<Type>) {
         match result {
             None => {
                 self.push_str("()");

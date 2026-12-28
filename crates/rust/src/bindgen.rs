@@ -1074,11 +1074,12 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 );
 
                 // ... then call the function with all our operands
-                let async_ = matches!(func.kind, FunctionKind::AsyncFreestanding)
+                let async_ = func.kind.is_async()
                     && !sig.results.is_empty()
                     && self.r#gen.r#gen.opts.symmetric;
                 if async_ {
-                    self.push_str("wit_bindgen::rt::async_support::await_result(move || unsafe {");
+                    // an integer, because a pointer living across the await would prevent `Send`
+                    self.push_str("let wait_for = ");
                     results.push(String::new());
                 } else if !sig.results.is_empty() {
                     self.push_str("let ret = ");
@@ -1088,7 +1089,19 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 self.push_str("(");
                 self.push_str(&operands.join(", "));
                 if async_ {
-                    self.push_str(")}).await;\n");
+                    self.push_str(") as usize;\n");
+                    self.push_str("wit_bindgen::rt::async_support::await_result(move || wait_for as *mut u8).await;\n");
+                    if sig.retptr
+                        && let Some(ptr) = operands.last()
+                        && self.src.contains(&format!("let {ptr} = ret_area.0"))
+                    {
+                        // same reason: get the pointer to the result again
+                        let ptr = ptr.clone();
+                        uwriteln!(
+                            self.src,
+                            "let {ptr} = ret_area.0.as_mut_ptr().cast::<u8>();"
+                        );
+                    }
                 } else {
                     self.push_str(");\n");
                 }

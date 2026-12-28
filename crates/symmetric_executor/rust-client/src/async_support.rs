@@ -111,11 +111,13 @@ fn symmetric_callback_sub<F: FusedFuture<Output = ()>>(obj: *mut ()) -> *mut () 
 
     match unsafe { poll(pinned_state) } {
         Poll::Ready(_) => {
+            // Signal immediately: other events this future waited for (e.g. in a select) might
+            // never trigger
+            if let Some(waker) = state_inner.completion_event.take() {
+                waker.activate();
+            }
             // free obj if last instance finished
             if state_inner.instances == 0 {
-                if let Some(waker) = &state_inner.completion_event {
-                    waker.activate();
-                }
                 drop(state_inner);
                 #[cfg(feature = "trace")]
                 println!(" state {:x?} dropped", state);

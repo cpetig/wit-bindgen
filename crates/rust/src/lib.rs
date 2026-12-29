@@ -479,7 +479,7 @@ impl RustWasm {
         } else {
             SizeAlign::default()
         };
-        sizes.fill(resolve)?;
+        sizes.fill(resolve, self.world.unwrap())?;
 
         Ok(InterfaceGenerator {
             identifier,

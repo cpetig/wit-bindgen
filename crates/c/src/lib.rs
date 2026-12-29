@@ -11,8 +11,8 @@ use wit_bindgen_core::abi::{
 };
 use wit_bindgen_core::{
     AnonymousTypeGenerator, AsyncFilterSet, Direction, Files, InterfaceGenerator as _, Ns,
-    WorldGenerator, dealias, make_external_component, make_external_symbol, uwrite, uwriteln,
-    wit_parser::*,
+    WorldGenerator, dealias, make_external_component, make_external_symbol, symbol_extensions,
+    uwrite, uwriteln, wit_parser::*,
 };
 use wit_component::StringEncoding;
 
@@ -26,6 +26,7 @@ struct C {
     return_pointer_area_align: Alignment,
     names: Ns,
     needs_string: bool,
+    needs_error_context: bool,
     needs_union_int32_float: bool,
     needs_union_float_int32: bool,
     needs_union_int64_double: bool,
@@ -205,7 +206,7 @@ impl WorldGenerator for C {
         if self.opts.symmetric {
             self.sizes = SizeAlign::new_symmetric();
         }
-        self.sizes.fill(resolve)?;
+        self.sizes.fill(resolve, world)?;
         self.world_id = Some(world);
 
         let mut interfaces = HashMap::new();
@@ -536,6 +537,13 @@ impl WorldGenerator for C {
         for include in self.c_includes.iter() {
             uwriteln!(c_str, "#include {include}");
         }
+        if self.needs_error_context && self.opts.symmetric {
+            // used to lower error-contexts
+            uwriteln!(
+                c_str,
+                "\nextern uint32_t wit_error_context_clone(uint32_t handle);"
+            );
+        }
         c_str.push_str(&self.src.c_defs);
         c_str.push_str(&self.src.c_fns);
 
@@ -566,6 +574,61 @@ impl WorldGenerator for C {
                   size_t len;\n\
                 }} {snake}_string_t;",
                 ty = self.char_type(),
+            );
+        }
+
+        if self.needs_error_context {
+            uwriteln!(
+                h_str,
+                "
+                typedef uint32_t {snake}_error_context_t;
+
+                // Creates an error-context with a debug message.
+                {snake}_error_context_t {snake}_error_context_new({snake}_string_t *message);
+                // Retrieves the debug message, which the caller must free.
+                void {snake}_error_context_debug_message({snake}_error_context_t handle, {snake}_string_t *ret);
+                void {snake}_error_context_drop({snake}_error_context_t handle);"
+            );
+            // Symmetric components share the implementation of the runtime.
+            let symmetric = self.opts.symmetric;
+            let attr = |name: &str| {
+                if symmetric {
+                    String::new()
+                } else {
+                    format!(
+                        "__attribute__((__import_module__(\"$root\"), __import_name__(\"[error-context-{name}]\")))\n"
+                    )
+                }
+            };
+            let prefix = if symmetric {
+                "wit_error_context"
+            } else {
+                "__error_context"
+            };
+            uwriteln!(
+                c_str,
+                r#"
+// Error-context Helper Functions
+{new_attr}extern uint32_t {prefix}_new(uint8_t *ptr, size_t len);
+
+{snake}_error_context_t {snake}_error_context_new({snake}_string_t *message) {{
+    return {prefix}_new((uint8_t *) message->ptr, message->len);
+}}
+
+{message_attr}extern void {prefix}_debug_message(uint32_t handle, {snake}_string_t *ret);
+
+void {snake}_error_context_debug_message({snake}_error_context_t handle, {snake}_string_t *ret) {{
+    {prefix}_debug_message(handle, ret);
+}}
+
+{drop_attr}extern void {prefix}_drop(uint32_t handle);
+
+void {snake}_error_context_drop({snake}_error_context_t handle) {{
+    {prefix}_drop(handle);
+}}"#,
+                new_attr = attr("new-utf8"),
+                message_attr = attr("debug-message-utf8"),
+                drop_attr = attr("drop"),
             );
         }
 
@@ -696,7 +759,12 @@ impl C {
                 dst.push_str("string_t");
                 self.needs_string = true;
             }
-            Type::ErrorContext => dst.push_str("error_context"),
+            Type::ErrorContext => {
+                dst.push_str(&self.world.to_snake_case());
+                dst.push_str("_error_context_t");
+                self.needs_error_context = true;
+                self.needs_string = true;
+            }
             Type::Id(id) => {
                 if let Some(name) = self.type_names.get(id) {
                     dst.push_str(name);
@@ -756,6 +824,10 @@ impl C {
             Bitcast::I64ToP64 | Bitcast::P64ToI64 => {
                 format!("{op}")
             }
+            // Pointers are wider than 32 bit in the (native) symmetric ABI.
+            Bitcast::I32ToP if self.opts.symmetric => {
+                format!("(uint8_t *) (uintptr_t) {op}")
+            }
             Bitcast::P64ToP | Bitcast::I32ToP | Bitcast::LToP => {
                 format!("(uint8_t *) {op}")
             }
@@ -794,31 +866,18 @@ extern void {snake}_thread_resume_later(uint32_t thread);
 
 __attribute__((__import_module__("$root"), __import_name__("[thread-suspend]")))
 extern uint32_t {snake}_thread_suspend(void);
-__attribute__((__import_module__("$root"), __import_name__("[cancellable][thread-suspend]")))
-extern uint32_t {snake}_thread_suspend_cancellable(void);
-
-__attribute__((__import_module__("$root"), __import_name__("[cancellable][thread-yield]")))
-extern uint32_t {snake}_thread_yield_cancellable(void);
 
 __attribute__((__import_module__("$root"), __import_name__("[thread-suspend-then-resume]")))
 extern uint32_t {snake}_thread_suspend_then_resume(uint32_t thread);
-__attribute__((__import_module__("$root"), __import_name__("[cancellable][thread-suspend-then-resume]")))
-extern uint32_t {snake}_thread_suspend_then_resume_cancellable(uint32_t thread);
 
 __attribute__((__import_module__("$root"), __import_name__("[thread-yield-then-resume]")))
 extern uint32_t {snake}_thread_yield_then_resume(uint32_t thread);
-__attribute__((__import_module__("$root"), __import_name__("[cancellable][thread-yield-then-resume]")))
-extern uint32_t {snake}_thread_yield_then_resume_cancellable(uint32_t thread);
 
 __attribute__((__import_module__("$root"), __import_name__("[thread-suspend-then-promote]")))
 extern uint32_t {snake}_thread_suspend_then_promote(uint32_t thread);
-__attribute__((__import_module__("$root"), __import_name__("[cancellable][thread-suspend-then-promote]")))
-extern uint32_t {snake}_thread_suspend_then_promote_cancellable(uint32_t thread);
 
 __attribute__((__import_module__("$root"), __import_name__("[thread-yield-then-promote]")))
 extern uint32_t {snake}_thread_yield_then_promote(uint32_t thread);
-__attribute__((__import_module__("$root"), __import_name__("[cancellable][thread-yield-then-promote]")))
-extern uint32_t {snake}_thread_yield_then_promote_cancellable(uint32_t thread);
             "#
         );
     }
@@ -945,15 +1004,18 @@ void {snake}_waitable_set_poll({snake}_waitable_set_t set, {snake}_event_t *even
 }}
 
 void {snake}_task_cancel(void) {{
-    wit_unsupported("task.cancel");
+    wit_task_cancel();
 }}
 
+// belongs to this component, unlike the state of `wit_async_support.c`
+static struct wit_backpressure {snake}_backpressure_state;
+
 void {snake}_backpressure_inc(void) {{
-    wit_unsupported("backpressure.inc");
+    wit_backpressure_inc(&{snake}_backpressure_state);
 }}
 
 void {snake}_backpressure_dec(void) {{
-    wit_unsupported("backpressure.dec");
+    wit_backpressure_dec(&{snake}_backpressure_state);
 }}
 
 void* {snake}_context_get_0(void) {{
@@ -1150,8 +1212,8 @@ fn is_prim_type_id(resolve: &Resolve, id: TypeId) -> bool {
         | TypeDefKind::Result(_)
         | TypeDefKind::Future(_)
         | TypeDefKind::Stream(_)
+        | TypeDefKind::FixedLengthList(..)
         | TypeDefKind::Unknown => false,
-        TypeDefKind::FixedLengthList(..) => todo!(),
         TypeDefKind::Map(key, value) => is_prim_type(resolve, key) && is_prim_type(resolve, value),
     }
 }
@@ -1171,7 +1233,7 @@ pub fn push_ty_name(resolve: &Resolve, ty: &Type, src: &mut String) {
         Type::F32 => src.push_str("f32"),
         Type::F64 => src.push_str("f64"),
         Type::String => src.push_str("string"),
-        Type::ErrorContext => todo!(),
+        Type::ErrorContext => src.push_str("error_context"),
         Type::Id(id) => {
             let ty = &resolve.types[*id];
             if let Some(name) = &ty.name {
@@ -1237,7 +1299,11 @@ pub fn push_ty_name(resolve: &Resolve, ty: &Type, src: &mut String) {
                     push_ty_name(resolve, &Type::Id(*resource), src);
                 }
                 TypeDefKind::Unknown => unreachable!(),
-                TypeDefKind::FixedLengthList(..) => todo!(),
+                TypeDefKind::FixedLengthList(ty, size) => {
+                    src.push_str("array_");
+                    push_ty_name(resolve, ty, src);
+                    src.push_str(&format!("_{size}"));
+                }
                 TypeDefKind::Map(key, value) => {
                     src.push_str("map_");
                     push_ty_name(resolve, key, src);
@@ -1412,7 +1478,6 @@ impl Return {
                 self.retptrs.push(*orig_ty);
                 return;
             }
-            Type::ErrorContext => todo!("return_single for error-context"),
             _ => {
                 self.scalar = Some(Scalar::Type(*orig_ty));
                 return;
@@ -1462,11 +1527,11 @@ impl Return {
             | TypeDefKind::Record(_)
             | TypeDefKind::List(_)
             | TypeDefKind::Map(..)
+            | TypeDefKind::FixedLengthList(..)
             | TypeDefKind::Variant(_) => {}
 
             TypeDefKind::Resource => todo!("return_single for resource"),
             TypeDefKind::Unknown => unreachable!(),
-            TypeDefKind::FixedLengthList(..) => todo!(),
         }
 
         self.retptrs.push(*orig_ty);
@@ -1520,7 +1585,11 @@ extern void {ns}_{snake}_drop_own({own} handle);
                 Some((_, key)) => self.resolve.name_world_key(key),
                 None => unimplemented!("resource exports from worlds"),
             };
-            format!("[export]{module}")
+            if self.r#gen.opts.symmetric {
+                module
+            } else {
+                format!("[export]{module}")
+            }
         };
 
         // Symmetric handles are opaque pointers shared between the components
@@ -1530,7 +1599,7 @@ extern void {ns}_{snake}_drop_own({own} handle);
         let handle_ty = if symmetric { "uint8_t *" } else { "int32_t" };
         let drop_fn = if symmetric {
             make_external_symbol(
-                &import_module,
+                &format!("{}{import_module}", self.symmetric_import_prefix()),
                 &format!("[resource-drop]{name}"),
                 AbiVariant::GuestImport,
             )
@@ -1579,10 +1648,18 @@ void {ns}_{snake}_drop_own({own} handle) {{
                     "\nextern void {ns}_{snake}_drop_borrow({borrow} handle);\n"
                 ));
 
+                //
+                // Borrows aren't counted in the symmetric ABI, the handle is
+                // the pointer to the resource and belongs to the caller.
+                let drop_borrow = if symmetric {
+                    "(void) handle;".to_string()
+                } else {
+                    format!("{drop_fn}(handle.__handle);")
+                };
                 self.src.c_helpers(&format!(
                     "
 void {ns}_{snake}_drop_borrow({borrow} handle) {{
-    {drop_fn}(handle.__handle);
+    {drop_borrow}
 }}
                 "
                 ));
@@ -1638,8 +1715,27 @@ void {ns}_{snake}_destructor({ty_name} *rep);
                 "
             ));
 
-            self.src.c_helpers(&format!(
-                r#"
+            if symmetric {
+                // The handle is the pointer to the representation, and other
+                // components call the drop function directly.
+                self.src.c_helpers(&format!(
+                    r#"
+{own} {ns}_{snake}_new({ty_name} *rep) {{
+    return ({own}) {{ (uint8_t *) rep }};
+}}
+
+{ty_name}* {ns}_{snake}_rep({own} handle) {{
+    return ({ty_name}*) handle.__handle;
+}}
+
+void {drop_fn}(uint8_t *handle) {{
+    {ns}_{snake}_destructor(({ty_name}*) handle);
+}}
+                "#
+                ));
+            } else {
+                self.src.c_helpers(&format!(
+                    r#"
 __attribute__(( __import_module__("[export]{module}"), __import_name__("[resource-new]{name}")))
 extern int32_t __wasm_import_{ns}_{snake}_new(int32_t);
 
@@ -1659,7 +1755,8 @@ void __wasm_export_{ns}_{snake}_dtor({ns}_{snake}_t* arg) {{
     {ns}_{snake}_destructor(arg);
 }}
                 "#
-            ));
+                ));
+            }
         }
 
         self.r#gen.resources.insert(
@@ -1834,13 +1931,18 @@ void __wasm_export_{ns}_{snake}_dtor({ns}_{snake}_t* arg) {{
 
     fn type_fixed_length_list(
         &mut self,
-        _id: TypeId,
+        id: TypeId,
         _name: &str,
-        _ty: &Type,
-        _size: u32,
-        _docs: &Docs,
+        ty: &Type,
+        size: u32,
+        docs: &Docs,
     ) {
-        todo!("named fixed-length list types are not yet supported in the C backend")
+        self.src.h_defs("\n");
+        self.docs(docs, SourceType::HDefs);
+        self.start_typedef_struct(id);
+        self.print_ty(SourceType::HDefs, ty);
+        uwriteln!(self.src.h_defs, " elems[{size}];");
+        self.finish_typedef_struct(id);
     }
 
     fn type_map(&mut self, id: TypeId, _name: &str, key: &Type, value: &Type, docs: &Docs) {
@@ -1970,14 +2072,14 @@ impl<'a> wit_bindgen_core::AnonymousTypeGenerator<'a> for InterfaceGenerator<'a>
         todo!("print_anonymous_type for type");
     }
 
-    fn anonymous_type_fixed_length_list(
-        &mut self,
-        _id: TypeId,
-        _ty: &Type,
-        _size: u32,
-        _docs: &Docs,
-    ) {
-        todo!("print_anonymous_type for fixed length list");
+    fn anonymous_type_fixed_length_list(&mut self, id: TypeId, ty: &Type, size: u32, _docs: &Docs) {
+        self.src.h_defs("\ntypedef ");
+        self.src.h_defs("struct {\n");
+        let ty = self.r#gen.type_name(ty);
+        uwriteln!(self.src.h_defs, "{ty} elems[{size}];");
+        self.src.h_defs("}");
+        self.src.h_defs(" ");
+        self.print_typedef_target(id);
     }
 
     fn anonymous_type_map(&mut self, id: TypeId, key: &Type, value: &Type, _docs: &Docs) {
@@ -2168,7 +2270,11 @@ impl InterfaceGenerator<'_> {
                 self.free(&Type::Id(*id), "*ptr");
             }
             TypeDefKind::Unknown => unreachable!(),
-            TypeDefKind::FixedLengthList(..) => todo!(),
+            TypeDefKind::FixedLengthList(t, size) => {
+                uwriteln!(self.src.c_helpers, "for (size_t i = 0; i < {size}; i++) {{");
+                self.free(t, "&ptr->elems[i]");
+                self.src.c_helpers("}\n");
+            }
             TypeDefKind::Map(key, value) => {
                 let entry_name = self.map_entry_typename(id);
                 self.src.c_helpers("size_t map_len = ptr->len;\n");
@@ -2192,17 +2298,122 @@ impl InterfaceGenerator<'_> {
         self.r#gen.dtor_funcs.insert(id, format!("{prefix}_free"));
     }
 
-    fn free(&mut self, ty: &Type, expr: &str) {
-        match ty {
-            Type::Id(id) => {
-                if let Some(dtor) = self.r#gen.dtor_funcs.get(&id) {
-                    self.src.c_helpers(&format!("{dtor}({expr});\n"));
+    /// Statements dropping all handles owned by the value `expr` of type `ty`,
+    /// which the `_free` functions don't do.
+    fn drop_handles(&mut self, ty: &Type, expr: &str, depth: usize) -> String {
+        let Type::Id(id) = ty else {
+            return String::new();
+        };
+        let resolve = self.resolve;
+        let mut fields = Vec::new();
+        let each = |this: &mut Self, len: String, types: Vec<(&Type, String)>| {
+            let body = types
+                .iter()
+                .map(|(ty, elem)| this.drop_handles(ty, elem, depth + 1))
+                .collect::<String>();
+            if body.is_empty() {
+                body
+            } else {
+                format!("for (size_t i{depth} = 0; i{depth} < {len}; i{depth}++) {{\n{body}}}\n")
+            }
+        };
+        match &resolve.types[*id].kind {
+            TypeDefKind::Type(t) => return self.drop_handles(t, expr, depth),
+            TypeDefKind::Handle(Handle::Own(resource)) => {
+                let resource = dealias(resolve, *resource);
+                let drop_fn = &self.r#gen.resources[&resource].drop_fn;
+                return format!("{drop_fn}({expr}.__handle);\n");
+            }
+            TypeDefKind::Future(_) | TypeDefKind::Stream(_) => {
+                let name = self.r#gen.type_name(ty);
+                let name = name.strip_suffix("_t").unwrap();
+                return format!("{name}_drop_readable({expr});\n");
+            }
+            TypeDefKind::List(t) => {
+                let elem = format!("{expr}.ptr[i{depth}]");
+                return each(self, format!("{expr}.len"), vec![(t, elem)]);
+            }
+            TypeDefKind::FixedLengthList(t, size) => {
+                let elem = format!("{expr}.elems[i{depth}]");
+                return each(self, size.to_string(), vec![(t, elem)]);
+            }
+            TypeDefKind::Map(key, value) => {
+                let entry = format!("{expr}.ptr[i{depth}]");
+                let types = vec![
+                    (key, format!("{entry}.key")),
+                    (value, format!("{entry}.value")),
+                ];
+                return each(self, format!("{expr}.len"), types);
+            }
+            // (condition, type, value)
+            TypeDefKind::Record(r) => {
+                for f in r.fields.iter() {
+                    let field = format!("{expr}.{}", to_c_ident(&f.name));
+                    fields.push((None, &f.ty, field));
                 }
             }
+            TypeDefKind::Tuple(t) => {
+                for (i, ty) in t.types.iter().enumerate() {
+                    fields.push((None, ty, format!("{expr}.f{i}")));
+                }
+            }
+            TypeDefKind::Option(t) => {
+                let is_some = format!("{expr}.is_some");
+                fields.push((Some(is_some), t, format!("{expr}.val")));
+            }
+            TypeDefKind::Result(r) => {
+                if let Some(ok) = &r.ok {
+                    let is_ok = format!("!{expr}.is_err");
+                    fields.push((Some(is_ok), ok, format!("{expr}.val.ok")));
+                }
+                if let Some(err) = &r.err {
+                    let is_err = format!("{expr}.is_err");
+                    fields.push((Some(is_err), err, format!("{expr}.val.err")));
+                }
+            }
+            TypeDefKind::Variant(v) => {
+                for (i, case) in v.cases.iter().enumerate() {
+                    if let Some(ty) = &case.ty {
+                        let is_case = format!("{expr}.tag == {i}");
+                        let val = format!("{expr}.val.{}", to_c_ident(&case.name));
+                        fields.push((Some(is_case), ty, val));
+                    }
+                }
+            }
+            TypeDefKind::Flags(_)
+            | TypeDefKind::Enum(_)
+            | TypeDefKind::Resource
+            | TypeDefKind::Handle(Handle::Borrow(_)) => {}
+            TypeDefKind::Unknown => unreachable!(),
+        }
+        let mut result = String::new();
+        for (condition, ty, expr) in fields {
+            let body = self.drop_handles(ty, &expr, depth);
+            match condition {
+                Some(condition) if !body.is_empty() => {
+                    result.push_str(&format!("if ({condition}) {{\n{body}}}\n"));
+                }
+                _ => result.push_str(&body),
+            }
+        }
+        result
+    }
+
+    fn free(&mut self, ty: &Type, expr: &str) {
+        let statement = self.free_statement(ty, expr);
+        self.src.c_helpers(&statement);
+    }
+
+    /// Statement (if any) releasing the memory of the value at the address `expr`
+    fn free_statement(&self, ty: &Type, expr: &str) -> String {
+        match ty {
+            Type::Id(id) => match self.r#gen.dtor_funcs.get(&id) {
+                Some(dtor) => format!("{dtor}({expr});\n"),
+                None => String::new(),
+            },
             Type::String => {
                 let snake = self.r#gen.world.to_snake_case();
-                self.src
-                    .c_helpers(&format!("{snake}_string_free({expr});\n"));
+                format!("{snake}_string_free({expr});\n")
             }
             Type::Bool
             | Type::U8
@@ -2215,16 +2426,21 @@ impl InterfaceGenerator<'_> {
             | Type::S64
             | Type::F32
             | Type::F64
-            | Type::Char => {}
-            Type::ErrorContext => todo!("error context free"),
+            | Type::Char => String::new(),
+            Type::ErrorContext => {
+                let snake = self.r#gen.world.to_snake_case();
+                format!("{snake}_error_context_drop(*{expr});\n")
+            }
         }
     }
 
     fn wasm_signature(&self, variant: AbiVariant, func: &Function) -> WasmSignature {
+        let world = self.r#gen.world_id.unwrap();
         if self.r#gen.opts.symmetric {
-            self.resolve.wasm_signature_symmetric(variant, func, true)
+            self.resolve
+                .wasm_signature_symmetric(world, variant, func, true)
         } else {
-            self.resolve.wasm_signature(variant, func)
+            self.resolve.wasm_signature(world, variant, func)
         }
     }
 
@@ -2238,15 +2454,39 @@ impl InterfaceGenerator<'_> {
         }
     }
 
+    /// Symbols of imports and exports are identical in the symmetric ABI, so
+    /// imports need a prefix if the same interface is exported as well (as in
+    /// Rust and C++).
+    fn symmetric_import_prefix(&self) -> &'static str {
+        if self.r#gen.opts.symmetric
+            && self.in_import
+            && let Some((_, key)) = self.interface
+            && let Some(world) = self.r#gen.world_id
+            // compare names, `generate_nominal_type_ids` gives the exported
+            // interface a different id
+            && let name = self.resolve.name_world_key(key)
+            && self.resolve.worlds[world]
+                .exports
+                .keys()
+                .any(|key| self.resolve.name_world_key(key) == name)
+        {
+            "imp_"
+        } else {
+            ""
+        }
+    }
+
     fn abi_symbol(&self, interface_id: Option<&WorldKey>, func: &Function) -> String {
-        let mut name = String::new();
+        let mut name = String::from(self.symmetric_import_prefix());
         match interface_id {
             Some(id) => name.push_str(&self.resolve.name_world_key(id)),
+            // functions of the world have no module name in the symmetric ABI
+            None if self.r#gen.opts.symmetric => {}
             None => {
                 name.push_str(&self.r#gen.world);
             }
         }
-        make_external_symbol(
+        let mut symbol = make_external_symbol(
             &name,
             &func.name,
             if self.in_import || self.r#gen.opts.symmetric {
@@ -2254,7 +2494,12 @@ impl InterfaceGenerator<'_> {
             } else {
                 AbiVariant::GuestExport
             },
-        )
+        );
+        if self.r#gen.opts.symmetric {
+            // async functions carry a suffix in the symmetric ABI (as in Rust and C++)
+            symbol.push_str(symbol_extensions(func));
+        }
+        symbol
     }
 
     fn c_func_name(&self, interface_id: Option<&WorldKey>, func: &Function) -> String {
@@ -2385,6 +2630,7 @@ impl InterfaceGenerator<'_> {
         f.src.push_str(&optional_adapters);
         abi::call(
             f.r#gen.resolve,
+            f.r#gen.r#gen.world_id.unwrap(),
             AbiVariant::GuestImport,
             if symmetric {
                 LiftLower::Symmetric
@@ -2434,6 +2680,7 @@ impl InterfaceGenerator<'_> {
                 let param = &c_sig.params[i].1;
                 params.extend(abi::lower_flat(
                     f.r#gen.resolve,
+                    f.r#gen.r#gen.world_id.unwrap(),
                     &mut f,
                     param.clone(),
                     ty,
@@ -2499,7 +2746,7 @@ impl InterfaceGenerator<'_> {
                 "\n__attribute__((__export_name__(\"{prefix}{export_name}\")))"
             );
         }
-        let import_name = if let Some(module) = core_module_name {
+        let mut import_name = if let Some(module) = core_module_name {
             make_external_symbol(
                 &module,
                 &func.name,
@@ -2512,11 +2759,22 @@ impl InterfaceGenerator<'_> {
         } else {
             make_external_component(&export_name)
         };
+        if symmetric {
+            // async functions carry a suffix in the symmetric ABI (as in Rust and C++)
+            import_name.push_str(symbol_extensions(func));
+        }
         //        self.abi_symbol(interface_name, func);
         //let import_name = self.r#gen.names.tmp(&format!("__wasm_export_{name}"));
 
+        let adapter_start = self.src.c_adapters.len();
         let mut f = FunctionBindgen::new(self, h_sig, &import_name);
+        // An async function implemented synchronously (`--sync`) still has the
+        // symbol of an async function, so it must return the (absent) event
+        // subscription the caller waits for.
+        let sync_impl_of_async =
+            symmetric && !async_ && sig.results.is_empty() && !symbol_extensions(func).is_empty();
         match sig.results.len() {
+            0 if sync_impl_of_async => f.r#gen.src.c_adapters("uint8_t *"),
             0 => f.r#gen.src.c_adapters("void"),
             1 => f.r#gen.src.c_adapters(wasm_type(sig.results[0])),
             _ => unimplemented!("multi-value return not supported"),
@@ -2545,6 +2803,7 @@ impl InterfaceGenerator<'_> {
         // Perform all lifting/lowering and append it to our src.
         abi::call(
             f.r#gen.resolve,
+            f.r#gen.r#gen.world_id.unwrap(),
             variant,
             if symmetric {
                 LiftLower::Symmetric
@@ -2558,9 +2817,17 @@ impl InterfaceGenerator<'_> {
         let FunctionBindgen {
             src,
             deferred_task_return,
+            queued_call,
             ..
         } = f;
         self.src.c_adapters(&src);
+        self.src
+            .c_adapters
+            .as_mut_string()
+            .insert_str(adapter_start, &queued_call);
+        if sync_impl_of_async {
+            self.src.c_adapters("return NULL;\n");
+        }
         self.src.c_adapters("}\n");
 
         if async_ {
@@ -2675,7 +2942,12 @@ void {fn_name}_return({return_ty}) {{
 
             let mut f = FunctionBindgen::new(self, c_sig, &import_name);
             f.params = params;
-            abi::post_return(f.r#gen.resolve, func, &mut f);
+            abi::post_return(
+                f.r#gen.resolve,
+                f.r#gen.r#gen.world_id.unwrap(),
+                func,
+                &mut f,
+            );
             let FunctionBindgen { src, .. } = f;
             self.src.c_fns(&src);
             self.src.c_fns("}\n");
@@ -3021,7 +3293,7 @@ void {fn_name}_return({return_ty}) {{
                 TypeDefKind::Type(ty) => self.contains_droppable_borrow(ty),
 
                 TypeDefKind::Unknown => false,
-                TypeDefKind::FixedLengthList(..) => todo!(),
+                TypeDefKind::FixedLengthList(ty, _) => self.contains_droppable_borrow(ty),
                 TypeDefKind::Map(key, value) => {
                     self.contains_droppable_borrow(key) || self.contains_droppable_borrow(value)
                 }
@@ -3249,13 +3521,15 @@ impl InterfaceGenerator<'_> {
             }
         };
         // Reader and writer must not share memory, so strings are copied when
-        // written. Other payloads containing pointers are not.
-        let (own_fn, own_def) = if matches!(payload_type, Some(Type::String)) {
+        // written (the copy belongs to the reader if it is transferred, otherwise
+        // it is freed again). Other payloads containing pointers are not.
+        let (own_fn, disown_fn, own_def) = if matches!(payload_type, Some(Type::String)) {
             let string_ty = self.r#gen.type_name(&Type::String);
             let char_ty = self.r#gen.char_type();
             self.r#gen.c_include("<string.h>");
             (
                 format!("{name}__own"),
+                format!("{name}__disown"),
                 format!(
                     r#"
 static void {name}__own(void *elems, size_t count) {{
@@ -3267,11 +3541,18 @@ static void {name}__own(void *elems, size_t count) {{
         strings[i].ptr = copy;
     }}
 }}
+
+static void {name}__disown(void *elems, size_t count) {{
+    {string_ty} *strings = ({string_ty} *) elems;
+    for (size_t i = 0; i < count; i++) {{
+        if (strings[i].len != 0) free(strings[i].ptr);
+    }}
+}}
 "#
                 ),
             )
         } else {
-            ("NULL".to_string(), String::new())
+            ("NULL".to_string(), "NULL".to_string(), String::new())
         };
         let empty = "";
         uwriteln!(
@@ -3286,7 +3567,7 @@ static void {name}__own(void *elems, size_t count) {{
 }}
 
 {snake}_waitable_status_t {name}_write({name}_writer_t writer{write_arg_ty}) {{
-    return wit_stream_write(writer, {write_args}, {elem_size}, {is_future}, {own_fn});
+    return wit_stream_write(writer, {write_args}, {elem_size}, {is_future}, {own_fn}, {disown_fn});
 }}
 
 {snake}_waitable_status_t {name}_cancel_read({ty} reader){empty} {{
@@ -3347,6 +3628,10 @@ struct FunctionBindgen<'a, 'b> {
     /// For symmetric async exports with a result: the name of the (wasm)
     /// parameter holding the location the caller wants the result written to.
     async_export_retptr: Option<String>,
+
+    /// For symmetric async exports: functions to start or cancel a call which
+    /// was delayed by backpressure, to be emitted before the export.
+    queued_call: String,
 
     /// Borrows observed during lifting an export, that will need to be dropped when the guest
     /// function exits.
@@ -3430,11 +3715,99 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             borrows: Vec::new(),
             deferred_task_return: DeferredTaskReturn::None,
             async_export_retptr: None,
+            queued_call: String::new(),
         }
     }
 
     fn symmetric(&self) -> bool {
         self.r#gen.r#gen.opts.symmetric
+    }
+
+    /// Symmetric async exports: while backpressure is active the (already
+    /// lifted) arguments are stored, and the function is called once
+    /// backpressure is released.
+    fn queue_call_under_backpressure(
+        &mut self,
+        func: &Function,
+        operands: &[String],
+        retptr: &str,
+    ) {
+        let snake = self.r#gen.r#gen.world.to_snake_case();
+        let symbol = self.func_to_call;
+        let user_function = self.sig.name.clone();
+        let args_ty = format!("struct __{symbol}_queued_args");
+
+        let mut fields = String::new();
+        let mut store = String::new();
+        let mut call = Vec::new();
+        let mut release = String::new();
+        for (i, (op, (byref, _))) in operands.iter().zip(&self.sig.params).enumerate() {
+            let ty = &func.params[i].ty;
+            let field = format!("args->arg{i}");
+            uwriteln!(fields, "{} arg{i};", self.r#gen.r#gen.type_name(ty));
+            uwriteln!(store, "{field} = {op};");
+            // the same conventions as for the direct call
+            let is_option = matches!(
+                ty,
+                Type::Id(id) if matches!(self.r#gen.resolve.types[*id].kind, TypeDefKind::Option(_))
+            );
+            call.push(if *byref {
+                format!("&{field}")
+            } else if is_option {
+                format!("{field}.is_some ? &({field}.val) : NULL")
+            } else {
+                field.clone()
+            });
+            // these functions don't exist without helpers
+            if !self.r#gen.r#gen.opts.no_helpers {
+                release.push_str(&self.r#gen.drop_handles(ty, &field, 0));
+                release.push_str(&self.r#gen.free_statement(ty, &format!("&{field}")));
+            }
+        }
+        let call = call.join(", ");
+        let (cast, free_args) = if operands.is_empty() {
+            ("(void) data;".to_string(), "")
+        } else {
+            uwriteln!(self.queued_call, "\n{args_ty} {{\n{fields}}};");
+            (
+                format!("{args_ty} *args = ({args_ty} *) data;"),
+                "free(args);\n",
+            )
+        };
+        uwriteln!(
+            self.queued_call,
+            "
+static uint32_t __{symbol}_start_queued(void *data) {{
+  {cast}
+  {snake}_callback_code_t ret = {user_function}({call});
+  {free_args}return ret;
+}}
+
+static void __{symbol}_cancel_queued(void *data) {{
+  {cast}
+  {release}{free_args}}}
+"
+        );
+
+        let state = format!("{snake}_backpressure_state");
+        uwriteln!(self.src, "if (wit_backpressure_active(&{state})) {{");
+        let args = if operands.is_empty() {
+            "NULL"
+        } else {
+            uwriteln!(
+                self.src,
+                "{args_ty} *args = ({args_ty} *) malloc(sizeof({args_ty}));"
+            );
+            uwriteln!(self.src, "if (!args) abort();");
+            self.src.push_str(&store);
+            "args"
+        };
+        uwriteln!(
+            self.src,
+            "return wit_backpressure_queue(&{state}, {args}, {retptr}, __{symbol}_start_queued, \
+             __{symbol}_cancel_queued, __{symbol}_callback_adapter);
+            }}"
+        );
     }
 
     /// Whether strings and lists are about to be written to the caller's
@@ -3729,7 +4102,10 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     results.push(format!("({name}) {{ {op} }}"));
 
                     if let Handle::Borrow(id) = handle {
-                        if !self.r#gen.in_import && self.r#gen.autodrop_enabled() {
+                        if !self.r#gen.in_import
+                            && self.r#gen.autodrop_enabled()
+                            && !self.symmetric()
+                        {
                             // Here we've received a borrow of an imported resource, which is the
                             // kind we'll need to drop when the exported function is returning.
                             let ty = dealias(self.r#gen.resolve, *id);
@@ -4194,6 +4570,61 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 ));
             }
 
+            Instruction::FixedLengthListLower { size, .. } => {
+                for i in 0..*size {
+                    results.push(format!("({}).elems[{i}]", operands[0]));
+                }
+            }
+            Instruction::FixedLengthListLift { id, .. } => {
+                let name = self.r#gen.r#gen.type_name(&Type::Id(*id));
+                results.push(format!("({name}) {{ {{ {} }} }}", operands.join(", ")));
+            }
+            Instruction::FixedLengthListLowerToMemory { element, size, id } => {
+                let (body, results) = self.blocks.pop().unwrap();
+                assert!(results.is_empty());
+                let name = self.r#gen.r#gen.type_name(&Type::Id(*id));
+                let elem_name = self.r#gen.r#gen.type_name(element);
+                let array = self.locals.tmp("array");
+                let addr = self.locals.tmp("addr");
+                let i = self.locals.tmp("i");
+                let elem_size = self.r#gen.r#gen.sizes.size(element);
+                uwriteln!(self.src, "{{");
+                uwriteln!(self.src, "{name} {array} = {};", operands[0]);
+                uwriteln!(self.src, "uint8_t *{addr} = (uint8_t *) ({});", operands[1]);
+                uwriteln!(self.src, "for (size_t {i} = 0; {i} < {size}; {i}++) {{");
+                uwriteln!(self.src, "{elem_name} e = {array}.elems[{i}];");
+                uwriteln!(
+                    self.src,
+                    "uint8_t *base = {addr} + {i} * {};",
+                    elem_size.format(POINTER_SIZE_EXPRESSION)
+                );
+                uwriteln!(self.src, "(void) e;\n(void) base;");
+                uwrite!(self.src, "{body}");
+                uwriteln!(self.src, "}}\n}}");
+            }
+            Instruction::FixedLengthListLiftFromMemory { element, size, id } => {
+                let (body, block_results) = self.blocks.pop().unwrap();
+                let name = self.r#gen.r#gen.type_name(&Type::Id(*id));
+                let array = self.locals.tmp("array");
+                let addr = self.locals.tmp("addr");
+                let i = self.locals.tmp("i");
+                let elem_size = self.r#gen.r#gen.sizes.size(element);
+                uwriteln!(self.src, "{name} {array};");
+                uwriteln!(self.src, "{{");
+                uwriteln!(self.src, "uint8_t *{addr} = (uint8_t *) ({});", operands[0]);
+                uwriteln!(self.src, "for (size_t {i} = 0; {i} < {size}; {i}++) {{");
+                uwriteln!(
+                    self.src,
+                    "uint8_t *base = {addr} + {i} * {};",
+                    elem_size.format(POINTER_SIZE_EXPRESSION)
+                );
+                uwriteln!(self.src, "(void) base;");
+                uwrite!(self.src, "{body}");
+                uwriteln!(self.src, "{array}.elems[{i}] = {};", block_results[0]);
+                uwriteln!(self.src, "}}\n}}");
+                results.push(array);
+            }
+
             Instruction::IterElem { .. } => results.push("e".to_string()),
             Instruction::IterMapKey { .. } => results.push("map_key".to_string()),
             Instruction::IterMapValue { .. } => results.push("map_value".to_string()),
@@ -4258,6 +4689,8 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         // executor, the caller gets an event to wait for.
                         let task = self.locals.tmp("task");
                         let retptr = self.async_export_retptr.as_deref().unwrap_or("NULL");
+                        let retptr = retptr.to_string();
+                        self.queue_call_under_backpressure(func, operands, &retptr);
                         uwriteln!(
                             self.src,
                             "struct wit_task *{task} = wit_task_enter({retptr});"
@@ -4602,6 +5035,20 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 };
             }
 
+            Instruction::ErrorContextLift { .. } => {
+                results.push(format!("((uint32_t) {})", operands[0]));
+            }
+            Instruction::ErrorContextLower { .. } => {
+                if self.symmetric() {
+                    // the receiver gets a handle of its own
+                    results.push(format!(
+                        "((int32_t) wit_error_context_clone({}))",
+                        operands[0]
+                    ));
+                } else {
+                    results.push(format!("((int32_t) {})", operands[0]));
+                }
+            }
             Instruction::FutureLift { .. } | Instruction::StreamLift { .. } => {
                 if self.symmetric() {
                     results.push(format!("((uintptr_t) {})", operands[0]));
@@ -4729,12 +5176,12 @@ pub fn is_arg_by_pointer(resolve: &Resolve, ty: &Type) -> bool {
             TypeDefKind::Tuple(_)
             | TypeDefKind::Record(_)
             | TypeDefKind::List(_)
+            | TypeDefKind::FixedLengthList(..)
             | TypeDefKind::Map(..) => true,
             TypeDefKind::Future(_) => false,
             TypeDefKind::Stream(_) => false,
             TypeDefKind::Resource => todo!("is_arg_by_pointer for resource"),
             TypeDefKind::Unknown => unreachable!(),
-            TypeDefKind::FixedLengthList(..) => todo!(),
         },
         Type::String => true,
         _ => false,

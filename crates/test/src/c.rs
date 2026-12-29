@@ -1,5 +1,5 @@
 use crate::config::StringList;
-use crate::{Compile, Kind, LanguageMethods, Runner, Verify};
+use crate::{Compile, LanguageMethods, Runner, Verify};
 use anyhow::{Context, Result};
 use clap::Parser;
 use heck::ToSnakeCase;
@@ -57,11 +57,11 @@ impl LanguageMethods for C {
     fn should_fail_verify(
         &self,
         _runner: &Runner,
-        name: &str,
-        config: &crate::config::WitConfig,
+        _name: &str,
+        _config: &crate::config::WitConfig,
         _args: &[String],
     ) -> bool {
-        config.error_context || name.starts_with("named-fixed-length-list.wit")
+        false
     }
 
     fn codegen_test_variants(&self) -> &[(&str, &[&str])] {
@@ -82,50 +82,6 @@ impl LanguageMethods for C {
 
     fn verify(&self, runner: &Runner, v: &Verify<'_>) -> Result<()> {
         verify(runner, v, clang(runner))
-    }
-
-    fn should_fail_runtime1(
-        &self,
-        runner: &Runner,
-        test: &crate::Test,
-        component: &crate::Component,
-    ) -> bool {
-        // Resources exported by symmetric components are not supported yet
-        // (there are no `resource-new`/`resource-rep` and destructors are
-        // not hooked up), these components don't compile.
-        let file = component
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        runner.is_symmetric()
-            && matches!(
-                (test.name.as_str(), file),
-                ("accessors", "test")
-                    | ("resources", "resources")
-                    | ("resource-import-and-export", "intermediate")
-                    | ("resource-borrow", "test")
-                    | ("autodrop-borrows", "runner" | "autodropper" | "exporter")
-            )
-    }
-
-    fn should_fail_runtime2(
-        &self,
-        runner: &Runner,
-        name: &str,
-        component: &crate::Component,
-    ) -> bool {
-        runner.is_symmetric()
-            && (
-                // The C runner passes a list of lists it never allocated
-                // (`a.ptr` is uninitialized), which is harmless in a wasm
-                // module but crashes when running natively.
-                matches!(component.kind, crate::Kind::Runner) && name == "lists"
-                // Cancelling an import is not supported: the callee can't be
-                // asked to stop, as there are no backpressure and
-                // `task.cancel` either.
-                || name == "cancel-import"
-            )
     }
 
     fn generate_bindings_prepare(
@@ -257,13 +213,12 @@ fn compile(runner: &Runner, compile: &Compile<'_>, compiler: PathBuf) -> Result<
             cmd.arg("-Wl,--skip-wit-component");
         }
     } else {
-        cmd.arg("--shared").arg("-fPIC");
-        if matches!(compile.component.kind, Kind::Runner) {
-            let mut bindings_parent: PathBuf = compile.bindings_dir.into();
-            bindings_parent.pop();
-            cmd.arg("-L")
-                .arg(bindings_parent.to_str().unwrap().to_string());
-            cmd.arg("-ltest");
+        cmd.arg("--shared")
+            .arg("-fPIC")
+            .arg(crate::SYMMETRIC_LINK_ARG);
+        cmd.arg("-L").arg(compile.artifacts_dir);
+        for lib in compile.link_libs {
+            cmd.arg(format!("-l{lib}"));
         }
         // the executor and stream implementation, and the async support
         // built on top of it
@@ -316,6 +271,10 @@ fn verify(runner: &Runner, verify: &Verify<'_>, compiler: PathBuf) -> Result<()>
     .arg("-c")
     .arg("-o")
     .arg(verify.artifacts_dir.join("tmp.o"));
+    if runner.is_symmetric() {
+        // for wit_async_support.h
+        cmd.arg("-I").arg(c_client_dir()?);
+    }
     runner.run_command(&mut cmd)?;
     Ok(())
 }

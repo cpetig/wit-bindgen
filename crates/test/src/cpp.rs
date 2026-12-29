@@ -1,5 +1,5 @@
 use crate::config::StringList;
-use crate::{Kind, LanguageMethods, Runner};
+use crate::{LanguageMethods, Runner};
 use anyhow::Context;
 use heck::ToSnakeCase;
 use serde::Deserialize;
@@ -22,6 +22,10 @@ struct LangConfig {
     /// Space-separated list or array of compiler flags to pass.
     #[serde(default)]
     cflags: StringList,
+
+    /// The C++ standard to compile the bindings and the component with,
+    /// `c++20` by default (e.g. `c++17` for `--async-api future`).
+    std: Option<String>,
 }
 
 fn clangpp(runner: &Runner) -> PathBuf {
@@ -128,6 +132,12 @@ impl LanguageMethods for Cpp {
     fn compile(&self, runner: &Runner, compile: &crate::Compile) -> anyhow::Result<()> {
         let compiler = clangpp(runner);
         let config = compile.component.deserialize_lang_config::<LangConfig>()?;
+        let std_flag = format!("-std={}", config.std.as_deref().unwrap_or("c++20"));
+        // The `expected` test header (tl::expected, C++17 has no std::expected)
+        // can't coexist with libstdc++'s deprecated std::unexpected() handler,
+        // which is only declared up to C++20 (and in C++20 mode only with
+        // _GLIBCXX_USE_DEPRECATED).
+        let no_deprecated = config.std.as_deref() == Some("c++17");
 
         let cwd = std::env::current_dir()?;
         let mut helper_dir = cwd.clone();
@@ -169,11 +179,14 @@ impl LanguageMethods for Cpp {
             .arg("-Wextra")
             .arg("-Werror")
             .arg("-Wno-unused-parameter")
-            .arg("-std=c++20")
+            .arg(&std_flag)
             .arg("-c")
             .arg("-g")
             .arg("-o")
             .arg(&bindings_object);
+        if no_deprecated {
+            cmd.arg("-D_GLIBCXX_USE_DEPRECATED=0");
+        }
         runner.run_command(&mut cmd)?;
 
         // Now compile the runner's source code to with the above object and the
@@ -207,10 +220,13 @@ impl LanguageMethods for Cpp {
             .arg("-Werror")
             .arg("-Wc++-compat")
             .arg("-Wno-unused-parameter")
-            .arg("-std=c++20")
+            .arg(&std_flag)
             .arg("-g")
             .arg("-o")
             .arg(&output);
+        if no_deprecated {
+            cmd.arg("-D_GLIBCXX_USE_DEPRECATED=0");
+        }
         for flag in Vec::from(config.cflags) {
             cmd.arg(flag);
         }
@@ -218,13 +234,23 @@ impl LanguageMethods for Cpp {
             cmd.arg("-mexec-model=reactor");
             cmd.arg("-Wl,--skip-wit-component");
         } else {
+            let mut version_script = compile
+                .bindings_dir
+                .join(format!("{}.verscr", compile.component.bindgen.world));
+            if compile.component.contents.contains("int main(") {
+                // A runner with a `main` instead of the `run` export is started
+                // by calling `main`, so export it as well.
+                let exported = std::fs::read_to_string(&version_script)?.replacen(
+                    "global:",
+                    "global:\n    main;",
+                    1,
+                );
+                version_script = version_script.with_extension("main.verscr");
+                std::fs::write(&version_script, exported)?;
+            }
             cmd.arg("-fPIC").arg(format!(
                 "-Wl,--version-script={}",
-                compile
-                    .bindings_dir
-                    .join(format!("{}.verscr", compile.component.bindgen.world))
-                    .to_str()
-                    .unwrap() // .to_string(),
+                version_script.to_str().unwrap()
             ));
             for i in runner.cpp_state.as_ref().unwrap().native_deps.iter() {
                 cmd.arg(format!("-L{}", i.as_os_str().to_str().unwrap()));
@@ -235,13 +261,10 @@ impl LanguageMethods for Cpp {
                     }
                 }
             }
-            cmd.arg("-shared");
-            if matches!(compile.component.kind, Kind::Runner) {
-                let mut bindings_parent: PathBuf = compile.bindings_dir.into();
-                bindings_parent.pop();
-                cmd.arg("-L")
-                    .arg(bindings_parent.to_str().unwrap().to_string());
-                cmd.arg("-ltest");
+            cmd.arg("-shared").arg(crate::SYMMETRIC_LINK_ARG);
+            cmd.arg("-L").arg(compile.artifacts_dir);
+            for lib in compile.link_libs {
+                cmd.arg(format!("-l{lib}"));
             }
             cmd.arg("-L")
                 .arg(helper_dir3.to_str().unwrap().to_string())
@@ -287,6 +310,11 @@ impl LanguageMethods for Cpp {
         .arg("-c")
         .arg("-o")
         .arg(verify.artifacts_dir.join("tmp.o"));
+        if runner.is_symmetric() {
+            // for async_support.h
+            let client_dir = std::env::current_dir()?.join("crates/symmetric_executor/cpp-client");
+            cmd.arg("-I").arg(client_dir);
+        }
         runner.run_command(&mut cmd)?;
         Ok(())
     }
@@ -295,50 +323,18 @@ impl LanguageMethods for Cpp {
         &["--format"]
     }
 
-    fn should_fail_runtime1(
-        &self,
-        runner: &Runner,
-        test: &crate::Test,
-        component: &crate::Component,
-    ) -> bool {
-        // The coroutine based async bindings are not available for the symmetric ABI
-        const ASYNC_TESTS: &[&str] = &[
-            "async-cross-component-await",
-            "async-export-namespace",
-            "async-export-result",
-            "async-import-results",
-            "cancel-import",
-            "pending-import",
-            "ping-pong",
-            "return-string",
-            "simple-call-import",
-            "simple-future",
-            "simple-import-params-results",
-            "simple-pending-import",
-            "simple-stream",
-            "simple-stream-payload",
-            "simple-yield",
-            "stream-param-future-result",
-        ];
-        runner.is_symmetric()
-            && (ASYNC_TESTS.contains(&test.name.as_str())
-                || (matches!(component.kind, crate::Kind::Test)
-                    && (test.name == "resources" || test.name == "resource_borrow_in_record"))
-                || (matches!(component.kind, crate::Kind::Runner)
-                    && (test.name == "results"
-                        || test.name == "common-types"
-                        || test.name == /*async*/"future-string"
-                        || test.name == /*async*/"stream-string")))
-    }
-
-    fn should_fail_runtime2(
-        &self,
-        runner: &Runner,
-        name: &str,
-        component: &crate::Component,
-    ) -> bool {
-        // dbg!(runner);
-        runner.is_symmetric()
-            && (matches!(component.kind, crate::Kind::Test) && (name == "param-ownership"))
+    fn extra_bindgen_args(&self, runner: &Runner, bindgen: &crate::Bindgen) -> Vec<&'static str> {
+        // These tests are written for the `std::future` based API of the
+        // symmetric ABI, which is not the default (`wit::FutureReader`).
+        let std_future_test = bindgen
+            .wit_path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .is_some_and(|name| name == "future-string" || name == "stream-string");
+        if runner.is_symmetric() && std_future_test {
+            vec!["--async-api", "future"]
+        } else {
+            Vec::new()
+        }
     }
 }

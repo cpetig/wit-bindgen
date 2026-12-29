@@ -139,6 +139,10 @@ enum PayloadFor {
 }
 
 impl<'i> InterfaceGenerator<'i> {
+    fn world(&self) -> WorldId {
+        self.r#gen.world.unwrap()
+    }
+
     pub(super) fn generate_exports<'a>(
         &mut self,
         interface: Option<(InterfaceId, &WorldKey)>,
@@ -219,7 +223,7 @@ impl<'i> InterfaceGenerator<'i> {
             pub unsafe fn _export_drop_{resource_snake}_cabi<T: {trait_name}>(arg0: usize) {{
                 #[cfg(target_arch = "wasm32")]
                 _rt::run_ctors_once();
-                {resource_type}::dtor::<T>(arg0 as *mut u8);
+                unsafe {{ {resource_type}::dtor::<T>(arg0 as *mut u8); }}
             }}"#
                 );
             }
@@ -417,7 +421,7 @@ macro_rules! {macro_name} {{
                     r#"    #[cfg_attr(not(target_arch = "wasm32"), unsafe(no_mangle))]
     #[allow(non_snake_case)]
     unsafe extern "C" fn {dtor_symbol}(arg0: usize) {{
-      $($path_to_types)*::_export_drop_{snake}_cabi::<<$ty as $($path_to_types)*::Guest>::{camel}>(arg0)
+      unsafe {{ $($path_to_types)*::_export_drop_{snake}_cabi::<<$ty as $($path_to_types)*::Guest>::{camel}>(arg0) }}
     }}
 "#
                 );
@@ -720,7 +724,14 @@ macro_rules! {macro_name} {{
                 true,
                 &module,
             );
-            lower = self.lower_to_memory("ptr", "value", &payload_type, &module);
+            lower = self.lower_to_memory(
+                "ptr",
+                "value",
+                &payload_type,
+                &module,
+                // symmetric readers take ownership of the payload
+                self.r#gen.opts.symmetric,
+            );
         } else {
             lift = format!("let _ = ptr;");
             lower = format!("let _ = (ptr, value);");
@@ -901,10 +912,11 @@ pub mod vtable{ordinal} {{
             && symmetric::has_non_canonical_list_rust(self.resolve, &func.params)
         {
             self.needs_deallocate = true;
-            let _ = self.path_to_std_alloc_module();
+            // frees the memory when the function is done or its future is dropped
+            let rt = self.r#gen.runtime_path().to_string();
             uwriteln!(
                 self.src,
-                "let mut _deallocate: Vec<(*mut u8, _rt::alloc::Layout)> = Vec::new();"
+                "let mut _deallocate = {rt}::ArgumentBuffers::new();"
             );
         }
         self.src.push_str("unsafe {\n");
@@ -934,11 +946,20 @@ pub mod vtable{ordinal} {{
         }
     }
 
-    fn lower_to_memory(&mut self, address: &str, value: &str, ty: &Type, module: &str) -> String {
+    fn lower_to_memory(
+        &mut self,
+        address: &str,
+        value: &str,
+        ty: &Type,
+        module: &str,
+        handover: bool,
+    ) -> String {
         let symmetric = self.r#gen.opts.symmetric;
         let mut f = FunctionBindgen::new(self, Vec::new(), module, true, None);
+        f.handover = handover;
         abi::lower_to_memory(
             f.r#gen.resolve,
+            f.r#gen.world(),
             &mut f,
             address.into(),
             value.into(),
@@ -956,7 +977,14 @@ pub mod vtable{ordinal} {{
         module: &str,
     ) -> String {
         let mut f = FunctionBindgen::new(self, Vec::new(), module, true, None);
-        abi::deallocate_lists_in_types(f.r#gen.resolve, types, operands, indirect, &mut f);
+        abi::deallocate_lists_in_types(
+            f.r#gen.resolve,
+            f.r#gen.world(),
+            types,
+            operands,
+            indirect,
+            &mut f,
+        );
         format!("unsafe {{ {} }}", String::from(f.src))
     }
 
@@ -968,14 +996,28 @@ pub mod vtable{ordinal} {{
         module: &str,
     ) -> String {
         let mut f = FunctionBindgen::new(self, Vec::new(), module, true, None);
-        abi::deallocate_lists_and_own_in_types(f.r#gen.resolve, types, operands, indirect, &mut f);
+        abi::deallocate_lists_and_own_in_types(
+            f.r#gen.resolve,
+            f.r#gen.world(),
+            types,
+            operands,
+            indirect,
+            &mut f,
+        );
         format!("unsafe {{ {} }}", String::from(f.src))
     }
 
     fn lift_from_memory(&mut self, address: &str, ty: &Type, module: &str) -> String {
         let symmetric = self.r#gen.opts.symmetric;
         let mut f = FunctionBindgen::new(self, Vec::new(), module, true, None);
-        let result = abi::lift_from_memory(f.r#gen.resolve, &mut f, address.into(), ty, symmetric);
+        let result = abi::lift_from_memory(
+            f.r#gen.resolve,
+            f.r#gen.world(),
+            &mut f,
+            address.into(),
+            ty,
+            symmetric,
+        );
         format!("unsafe {{ {}\n{result} }}", String::from(f.src))
     }
 
@@ -990,6 +1032,7 @@ pub mod vtable{ordinal} {{
         let mut f = FunctionBindgen::new(self, params, module, false, should_return_self);
         abi::call(
             f.r#gen.resolve,
+            f.r#gen.world(),
             if async_ {
                 AbiVariant::GuestImportAsync
             } else {
@@ -1046,6 +1089,7 @@ pub mod vtable{ordinal} {{
             .collect::<Vec<_>>();
         let async_support = self.r#gen.async_support_path();
         let sig = self.resolve.wasm_signature_symmetric(
+            self.world(),
             AbiVariant::GuestImportAsync,
             func,
             self.r#gen.opts.symmetric,
@@ -1217,7 +1261,7 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
                     "let _param_ptr = unsafe {{ _ptr.add({}) }};\n",
                     offset.format(POINTER_SIZE_EXPRESSION)
                 );
-                let lower = self.lower_to_memory("_param_ptr", &name, ty, module);
+                let lower = self.lower_to_memory("_param_ptr", &name, ty, module, false);
                 start.push_str(&lower);
                 lowers.push(start);
                 param_lowers.push(name);
@@ -1230,6 +1274,7 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
                 let name = format!("_lower{i}");
                 results.extend(abi::lower_flat(
                     f.r#gen.resolve,
+                    f.r#gen.world(),
                     &mut f,
                     name.clone(),
                     ty,
@@ -1343,6 +1388,7 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
         };
         abi::call(
             f.r#gen.resolve,
+            f.r#gen.world(),
             variant,
             if f.r#gen.r#gen.opts.symmetric {
                 LiftLower::Symmetric
@@ -1357,9 +1403,16 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
             needs_cleanup_list,
             src,
             handle_decls,
+            task_started,
             ..
         } = f;
-        if async_ {
+        if async_ && task_started {
+            // `start_task` is part of `src`, after lifting the arguments
+            if needs_cleanup_list {
+                let vec = self.path_to_vec();
+                uwriteln!(self.src, "let mut cleanup_list = {vec}::new();");
+            }
+        } else if async_ {
             let async_support = self.r#gen.async_support_path();
             uwriteln!(self.src, "{async_support}::start_task(async move {{");
             uwriteln!(
@@ -1412,7 +1465,7 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
             self.src.push_str("{ unsafe {\n");
 
             let mut f = FunctionBindgen::new(self, params, self.wasm_import_module, false, None);
-            abi::post_return(f.r#gen.resolve, func, &mut f);
+            abi::post_return(f.r#gen.resolve, f.r#gen.world(), func, &mut f);
             let FunctionBindgen {
                 needs_cleanup_list,
                 src,
@@ -1488,12 +1541,29 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
 ",
         );
         let params = self.print_export_sig(func, async_);
+        // The symbol of an async function (suffix `A`) returns the event of its
+        // completion, `null` if it has completed. A sync lowered async function
+        // completes before it returns.
+        let returns_event = symmetric
+            && !async_
+            && !symbol_extensions(func).is_empty()
+            && self
+                .resolve
+                .wasm_signature_symmetric(self.world(), AbiVariant::GuestExport, func, true)
+                .results
+                .is_empty();
+        if returns_event {
+            self.push_str(" -> *mut u8");
+        }
         self.push_str(" {\n");
         uwriteln!(
             self.src,
             "unsafe {{ {path_to_self}::_export_{name_snake}_cabi::<{ty}>({}) }}",
             params.join(", ")
         );
+        if returns_event {
+            self.push_str("core::ptr::null_mut()\n");
+        }
         self.push_str("}\n");
 
         if async_ && !symmetric {
@@ -1552,9 +1622,12 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
         } else {
             AbiVariant::GuestExport
         };
-        let sig = self
-            .resolve
-            .wasm_signature_symmetric(variant, func, self.r#gen.opts.symmetric);
+        let sig = self.resolve.wasm_signature_symmetric(
+            self.world(),
+            variant,
+            func,
+            self.r#gen.opts.symmetric,
+        );
         let mut params = Vec::new();
         for (i, param) in sig.params.iter().enumerate() {
             let name = format!("arg{i}");
@@ -1577,7 +1650,9 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
     fn print_post_return_sig(&mut self, func: &Function) -> Vec<String> {
         self.src.push_str("(");
         let mut params = Vec::new();
-        let sig = self.resolve.wasm_signature(AbiVariant::GuestExport, func);
+        let sig = self
+            .resolve
+            .wasm_signature(self.world(), AbiVariant::GuestExport, func);
         for (i, result) in sig.results.iter().enumerate() {
             let name = format!("arg{i}");
             uwrite!(self.src, "{name}: {},", wasm_type(*result));
@@ -3217,8 +3292,13 @@ impl<'a> {camel}Borrow<'a>{{
 
         let wasm_resource = self.path_to_wasm_resource();
         let drop_name = format!("[resource-drop]{name}");
-        let export_name =
-            make_external_symbol(&wasm_import_module, &drop_name, AbiVariant::GuestImport);
+        // symmetric: don't drop imported resources with our own destructor if
+        // the same interface is exported as well
+        let symbol_module = match &self.r#gen.import_prefix {
+            Some(prefix) if self.in_import => format!("{prefix}{wasm_import_module}"),
+            _ => wasm_import_module.clone(),
+        };
+        let export_name = make_external_symbol(&symbol_module, &drop_name, AbiVariant::GuestImport);
         let intrinsic = crate::declare_import(
             &wasm_import_module,
             &drop_name,

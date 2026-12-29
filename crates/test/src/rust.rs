@@ -137,6 +137,14 @@ impl LanguageMethods for Rust {
                 &test_runner.join("src/main.rs"),
                 r#"
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A panic can block while it cancels a pending call, don't stall all tests.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        eprintln!("timeout");
+        // `exit` would run destructors, which can block as well
+        std::process::abort();
+    });
+
     // Set LD_LIBRARY_PATH to current directory
     // doesn't work for some reason ...
     // unsafe { env::set_var("LD_LIBRARY_PATH", ".") };
@@ -151,6 +159,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Call the run function
     if let Ok(run) = run {
         run();
+    } else if let Ok(main) = unsafe { lib.get::<extern "C" fn() -> i32>(b"main") } {
+        // a runner without the `run` export, but a C `main`
+        let result = main();
+        if result != 0 {
+            std::process::exit(result);
+        }
     } else {
         // try async run
         let run_async: libloading::Symbol<extern "C" fn() -> *mut wit_bindgen_symmetric_rt::EventSubscription2> = unsafe { lib.get(b"runA") }?;
@@ -363,7 +377,8 @@ path = 'lib.rs'
         let mut dylibs = Vec::new();
         let manifest_dir = compile.component.path.parent().unwrap();
 
-        let wasi_sdk_path = if link_shared {
+        // symmetric shared objects are linked by the native toolchain
+        let wasi_sdk_path = if link_shared && !runner.is_symmetric() {
             let path = runner.opts.c.wasi_sdk_path.as_ref();
             Some(path.ok_or_else(|| anyhow::anyhow!("need a wasi-sdk-path"))?)
         } else {
@@ -380,7 +395,14 @@ path = 'lib.rs'
             for flag in Vec::from(config.rustflags.clone()) {
                 cmd.arg(flag);
             }
-            if link_shared {
+            if link_shared && runner.is_symmetric() {
+                cmd.arg("-L").arg(&compile.artifacts_dir);
+                // find the `extern_dylibs` when running
+                cmd.arg(format!(
+                    "-Clink-arg=-Wl,-rpath,{}",
+                    compile.artifacts_dir.display()
+                ));
+            } else if link_shared {
                 cmd.arg("-Clink-arg=-shared");
                 cmd.arg("-Clink-self-contained=n");
                 cmd.arg(&format!(
@@ -435,15 +457,26 @@ path = 'lib.rs'
             cmd.arg(arg);
         }
         compile_cdylib(&mut cmd);
-        if runner.is_symmetric() && matches!(compile.component.kind, crate::Kind::Runner) {
-            // the generated import library (libtest.so) lives next to the bindings
-            if let Some(parent) = compile.bindings_dir.parent() {
-                cmd.arg(&format!("-Lnative={}", parent.display()));
+        if runner.is_symmetric() {
+            cmd.arg(format!("-Clink-arg={}", crate::SYMMETRIC_LINK_ARG));
+            // the generated import libraries live next to the bindings
+            cmd.arg(&format!("-Lnative={}", compile.artifacts_dir.display()));
+            let has_link_name = compile
+                .component
+                .bindgen
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("--link-name"));
+            if !has_link_name && !compile.link_libs.is_empty() {
+                cmd.arg("-Clink-arg=-Wl,--no-as-needed");
+                for lib in compile.link_libs {
+                    cmd.arg(&format!("-Clink-arg=-l{lib}"));
+                }
             }
         }
         runner.run_command(&mut cmd)?;
 
-        if link_shared {
+        if link_shared && !runner.is_symmetric() {
             let libc_so = wasi_sdk_path.unwrap().join(&format!(
                 "share/wasi-sysroot/lib/{}/libc.so",
                 runner.opts.rust.rust_target,
@@ -509,46 +542,17 @@ mod core {}
         Ok(())
     }
 
-    fn should_fail_runtime1(
-        &self,
-        runner: &Runner,
-        test: &crate::Test,
-        component: &crate::Component,
-    ) -> bool {
-        runner.is_symmetric()
-            && ((test.name == /*rust*/"other-dependencies"
-                || (test.name == "resource_floats" && component.name != "leaf")
-                || test.name == "map"
-                || test.name == /*rust*/"with-types")
-                || (test.name == /*async*/"yield-loop-receives-events"
-                    && component.name != "middle")
-                || (matches!(component.kind, crate::Kind::Test)
-                    && (test.name == /*async*/"simple-pending-import"
-                        || test.name == "simple-yield"
-//                        || test.name == /*async*/"stream-to-futures-stream"
-                        || test.name == /*async*/"cancel-import"))
-                || (matches!(component.kind, crate::Kind::Runner)
-                    && (test.name == "cancel-import"
-                        // async import with a result: the symmetric generator panics in abi.rs
-                        || test.name == /*async*/"async-cross-component-await"
-                        || test.name == "pending-import"
-                        || test.name == "results"
-                        || test.name == "resources"
-                        || test.name == "resource-import-and-export"
-                        || test.name == "resource_with_lists"
-                        || test.name == /*rust*/"equal-types"
-                        || test.name == /*rust*/"xcrate"
-                        || test.name == /*async*/"rust-cross-task-wakeup"
-                        || test.name == /*async*/"rust-lowered-send")))
-    }
-
     fn should_fail_runtime2(
         &self,
         runner: &Runner,
         name: &str,
         _component: &crate::Component,
     ) -> bool {
-        runner.is_symmetric() && (name == "skip" || name == "with-only-affects-imports")
+        runner.is_symmetric()
+            // `spawn_local` polls the task right away and `block_on` runs the
+            // whole symmetric executor, including tasks which were spawned
+            // outside of it.
+            && name == "block-on-spawn"
     }
 }
 

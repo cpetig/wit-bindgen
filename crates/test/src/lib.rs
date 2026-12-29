@@ -24,6 +24,7 @@ mod moonbit;
 mod runner;
 mod rust;
 mod wat;
+mod zig;
 
 /// Tool to run tests that exercise the `wit-bindgen` bindings generator.
 ///
@@ -204,6 +205,9 @@ struct Component {
 
     /// Runtime flags to wasmtime.
     wasmtime_flags: config::StringList,
+
+    /// Only used with `--symmetric`.
+    symmetric_only: bool,
 }
 
 #[derive(Clone)]
@@ -237,6 +241,7 @@ enum Language {
     MoonBit,
     Go,
     D,
+    Zig,
     Custom(custom::Language),
 }
 
@@ -247,6 +252,9 @@ struct Compile<'a> {
     bindings_dir: &'a Path,
     artifacts_dir: &'a Path,
     output: &'a Path,
+    /// Symmetric mode only: names (without `lib` prefix) of the import
+    /// libraries to link against, see `Runner::symmetric_import_libs`.
+    link_libs: &'a [String],
 }
 
 /// Helper structure to package up arguments when sent to language-specific
@@ -462,6 +470,7 @@ impl Runner {
             "mbt" => Language::MoonBit,
             "go" => Language::Go,
             "d" => Language::D,
+            "zig" => Language::Zig,
             other => Language::Custom(custom::Language::lookup(self, other)?),
         };
 
@@ -475,23 +484,6 @@ impl Runner {
         assert!(bindgen.args.is_empty());
         bindgen.args = config.args.into();
 
-        let has_link_name = bindgen
-            .args
-            .iter()
-            .any(|elem| elem.starts_with("--link-name"));
-        if self.is_symmetric() && matches!(kind, Kind::Runner) && !has_link_name {
-            match &language {
-                Language::Rust => {
-                    bindgen.args.push(String::from("--link-name"));
-                    bindgen.args.push(String::from("test"));
-                }
-                _ => {
-                    println!("Symmetric: --link_name missing from language {language:?}");
-                    // todo!();
-                }
-            }
-        }
-
         Ok(Component {
             name: path.file_stem().unwrap().to_str().unwrap().to_string(),
             path: path.to_path_buf(),
@@ -501,6 +493,7 @@ impl Runner {
             contents,
             lang_config: config.lang,
             wasmtime_flags: config.wasmtime_flags,
+            symmetric_only: config.symmetric_only,
         })
     }
 
@@ -570,10 +563,6 @@ impl Runner {
                 let mut args = Vec::new();
                 for arg in language.obj().default_bindgen_args_for_codegen() {
                     args.push(arg.to_string());
-                }
-
-                if self.is_symmetric() {
-                    args.push(String::from("--symmetric"))
                 }
 
                 codegen_tests.push((
@@ -725,6 +714,8 @@ impl Runner {
             // Discard components that are unrelated to the languages being
             // tested.
             .filter(|(_test, component)| self.include_language(&component.language))
+            // Some variants of a component are only for `--symmetric`.
+            .filter(|(_test, component)| self.is_symmetric() || !component.symmetric_only)
             .collect::<Vec<_>>();
 
         println!("=== Compiling components ===");
@@ -834,6 +825,14 @@ impl Runner {
                             should_fail = true;
                         }
                     }
+                    let files = [&runner]
+                        .into_iter()
+                        .chain(test_components.iter().map(|p| &p.0))
+                        .map(|c| c.path.file_name().unwrap().to_str().unwrap())
+                        .collect::<Vec<_>>();
+                    if should_fail_combination(&me, &case_name, &files) {
+                        should_fail = true;
+                    }
                     let case_name = case_name.to_string();
                     let runner = runner.clone();
                     let runner_path = runner_path.to_path_buf();
@@ -900,6 +899,18 @@ impl Runner {
             Ok(())
         }
 
+        // If the selected languages (or failed compilations) leave a world
+        // without any component this test can't be run, skip it.
+        for world in test.config.dependency_worlds() {
+            if !components.iter().any(|(c, _)| c.bindgen.world == world) {
+                println!(
+                    "skipping `{}` with {:?}: no components for `{world}`",
+                    test.name, runner.0.path
+                );
+                return Ok(());
+            }
+        }
+
         push(
             &test.config.dependency_worlds(),
             components,
@@ -934,24 +945,18 @@ impl Runner {
             .language
             .obj()
             .generate_bindings(self, &component.bindgen, &bindings_dir)?;
+        let link_libs = if self.is_symmetric() {
+            self.symmetric_import_libs(test, component, &artifacts_dir)?
+        } else {
+            Vec::new()
+        };
         let result = Compile {
             component,
             bindings_dir: &bindings_dir,
             artifacts_dir: &artifacts_dir,
             output: &output,
+            link_libs: &link_libs,
         };
-        // TODO: Figure this out for complex tests
-        if self.is_symmetric() && matches!(component.kind, Kind::Runner) {
-            let mut cmd = Command::new(self.wit_bindgen.clone());
-            cmd.arg("import-lib")
-                .arg(&component.bindgen.wit_path)
-                .arg("--world")
-                .arg("test")
-                .arg("--out-dir")
-                .arg(&artifacts_dir)
-                .arg("--symmetric");
-            self.run_command(&mut cmd)?;
-        }
         component.language.obj().compile(self, &result)?;
 
         if !self.is_symmetric() {
@@ -972,6 +977,65 @@ impl Runner {
         }
 
         Ok(output)
+    }
+
+    /// Symmetric mode: generates the import libraries `component` links
+    /// against and returns their names (without the `lib` prefix).
+    ///
+    /// Components of a test form a chain, in the order of the `dependencies`
+    /// list (the runner first), where each component imports from the ones
+    /// after it, like `compose_wasm_with_wasm_compose` composes them. For
+    /// every such dependency world `W` a stub library `libW.so` defining the
+    /// symbols of the world's exports is generated. At run time the real
+    /// component is found under the same name, see `runtime_test`. The stubs
+    /// are listed in chain order, so the nearest component providing a symbol
+    /// wins when several export the same interface.
+    ///
+    /// Components that also export an interface they import (the bindings then
+    /// name the imports `imp_...`) additionally get `libimp_W.so`, which
+    /// forwards to the symbols of `libW.so`. It also provides the exports which
+    /// are imported under a different name (`symmetric-renames`).
+    fn symmetric_import_libs(
+        &self,
+        test: &Test,
+        component: &Component,
+        artifacts_dir: &Path,
+    ) -> Result<Vec<String>> {
+        let worlds = test.config.dependency_worlds();
+        let deps = match component.kind {
+            Kind::Runner => &worlds[..],
+            Kind::Test => match worlds.iter().position(|w| *w == component.bindgen.world) {
+                Some(i) => &worlds[i + 1..],
+                None => &[],
+            },
+        };
+        let mut libs = Vec::new();
+        for world in deps {
+            let mut cmd = Command::new(self.wit_bindgen.clone());
+            cmd.arg("import-lib")
+                .arg(&component.bindgen.wit_path)
+                .arg("--world")
+                .arg(world)
+                .arg("--out-dir")
+                .arg(artifacts_dir)
+                .arg("--symmetric");
+            if matches!(component.kind, Kind::Test) {
+                cmd.arg("--forward-prefix").arg("imp_");
+                let renames = test.config.symmetric_renames.get(&component.bindgen.world);
+                for (import, target) in renames.into_iter().flatten() {
+                    let (target_world, export) = target
+                        .split_once('.')
+                        .with_context(|| format!("expected `world.export`, got `{target}`"))?;
+                    if target_world == world {
+                        cmd.arg("--rename").arg(format!("{import}={export}"));
+                    }
+                }
+                libs.push(format!("imp_{world}"));
+            }
+            self.run_command(&mut cmd)?;
+            libs.push(world.clone());
+        }
+        Ok(libs)
     }
 
     /// Executes a single test case.
@@ -1040,6 +1104,21 @@ impl Runner {
                 new_file.push(&newname);
                 symlink(p, new_file)?;
             }
+            // forwarding libraries (`libimp_<world>.so`) generated for the
+            // components importing from the others
+            for (c, _) in test_components.iter() {
+                let artifacts_dir = runner_wasm
+                    .parent()
+                    .unwrap()
+                    .join(format!("{}-{}", c.name, c.language));
+                for world in case.config.dependency_worlds() {
+                    let name = format!("libimp_{world}.so");
+                    let link = composed_wasm.join(&name);
+                    if !link.exists() && artifacts_dir.join(&name).exists() {
+                        symlink(artifacts_dir.join(&name), link)?;
+                    }
+                }
+            }
             let cwd = runner_wasm.parent().unwrap().parent().unwrap();
             let dir = cwd.join("rust");
             let wit_bindgen = dir.join("wit-bindgen");
@@ -1069,7 +1148,16 @@ impl Runner {
         for (i, (_component, component_path)) in test_components.iter().enumerate() {
             let main = match last_bytes.take() {
                 Some(bytes) => {
-                    path = runner_wasm.with_extension(&format!("composition{i}.wasm"));
+                    // Combinations sharing the same runner are composed in
+                    // parallel, so name the intermediate file after the whole
+                    // combination to keep it unique.
+                    let combination = test_components
+                        .iter()
+                        .map(|(_, p)| p.file_stem().unwrap_or_default().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    path =
+                        runner_wasm.with_extension(&format!("composition{i}-{combination}.wasm"));
                     std::fs::write(&path, &bytes)
                         .with_context(|| format!("failed to write temporary file {path:?}"))?;
                     path.as_path()
@@ -1345,6 +1433,66 @@ impl<'a> StepResult<'a> {
     }
 }
 
+/// Symmetric components have to call their own functions, even if another
+/// component exports the same interface (and comes first in the search order of
+/// the dynamic linker). Variables aren't affected, the C runtime shares them.
+const SYMMETRIC_LINK_ARG: &str = "-Wl,-Bsymbolic-functions";
+
+/// Combinations of components (file names, the runner first) of a runtime test
+/// which are expected to fail with the symmetric ABI. The
+/// `should_fail_runtime2` of the languages can only judge one component at a
+/// time, but these fail only in this combination.
+///
+/// The reason of each entry is documented at the entry. The runtime follows the
+/// canonical ABI for both orders of arrival and for partial transfers (a read
+/// completes with the first elements, a write stays pending until everything
+/// was consumed, the reader dropped or it was cancelled); what remains are
+/// limits of the clients (std::future, blocking C++17 writes), see
+/// "C++17 async API" in crates/cpp/DESIGN.md.
+const SYMMETRIC_EXPECTED_FAILURES: &[(&str, &[&str])] = &[
+    // "dropped future": the reader of a std::future can't tell that it has
+    // been dropped, so the value is read (and discarded) and the writer
+    // doesn't see the future dropped (`write` returns true / completes).
+    ("simple-future", &["runner.cpp", "test_cpp17.cpp"]),
+    ("simple-future", &["runner.rs", "test_cpp17.cpp"]),
+    ("simple-future", &["runner-nostd.rs", "test_cpp17.cpp"]),
+    // "late value": the std::future given to `ReadFuture` is not ready yet,
+    // a helper thread copies the value into the stream after the call
+    // returned, but test.c asserts that its read completes synchronously
+    // (a canonical writer which has written before the call).
+    ("simple-future", &["runner_cpp17.cpp", "test.c"]),
+    // "async export not done": the exported function of test_cpp17.cpp returns
+    // the std::future of a helper thread (std::async) which has not finished
+    // yet, but runner.c asserts that the call returned synchronously.
+    ("simple-future", &["runner.c", "test_cpp17.cpp"]),
+    // "blocking writer": the C++17 `stream_writer::write` blocks until the
+    // reader took the elements, so the reader is called before the write is
+    // in flight, but test.c asserts that its first read completes synchronously.
+    ("simple-stream", &["runner_cpp17.cpp", "test.c"]),
+    ("simple-stream-payload", &["runner_cpp17.cpp", "test.c"]),
+    // "starting": the C runner expects an import to stay in the "starting"
+    // state under backpressure and to keep its arguments when it is cancelled
+    // there, but symmetric calls start right away (they are queued by the
+    // callee) and own their arguments.
+    ("cancel-import", &["runner.c", "test.c"]),
+    ("cancel-import", &["runner.c", "test.cpp"]),
+    ("cancel-import", &["runner.c", "test.rs"]),
+    // "utf16": the C components of this test use UTF-16 strings, but there is no
+    // transcoding between directly linked components.
+    ("strings", &["runner.c", "test.cpp"]),
+    ("strings", &["runner.c", "test-symmetric.cpp"]),
+    ("strings", &["runner.c", "test.rs"]),
+    ("strings", &["runner.rs", "test.c"]),
+    ("strings", &["runner.cpp", "test.c"]),
+];
+
+fn should_fail_combination(runner: &Runner, name: &str, files: &[&str]) -> bool {
+    runner.is_symmetric()
+        && SYMMETRIC_EXPECTED_FAILURES
+            .iter()
+            .any(|(n, f)| *n == name && *f == files)
+}
+
 /// Helper trait for each language to implement which encapsulates
 /// language-specific logic.
 trait LanguageMethods {
@@ -1413,12 +1561,21 @@ trait LanguageMethods {
             Some(false) => {}
         }
 
+        for arg in self.extra_bindgen_args(runner, bindgen) {
+            cmd.arg(arg);
+        }
         for arg in bindgen.args.iter() {
             cmd.arg(arg);
         }
 
         runner.run_command(&mut cmd)?;
         Ok(())
+    }
+
+    /// Additional arguments for `wit-bindgen` which depend on the test, added
+    /// after the default arguments.
+    fn extra_bindgen_args(&self, _runner: &Runner, _bindgen: &Bindgen) -> Vec<&'static str> {
+        Vec::new()
     }
 
     /// Returns the default set of arguments that will be passed to
@@ -1493,6 +1650,7 @@ impl Language {
         Language::MoonBit,
         Language::Go,
         Language::D,
+        Language::Zig,
     ];
 
     fn obj(&self) -> &dyn LanguageMethods {
@@ -1505,6 +1663,7 @@ impl Language {
             Language::MoonBit => &moonbit::MoonBit,
             Language::Go => &go::Go,
             Language::D => &d::D,
+            Language::Zig => &zig::Zig,
             Language::Custom(custom) => custom,
         }
     }

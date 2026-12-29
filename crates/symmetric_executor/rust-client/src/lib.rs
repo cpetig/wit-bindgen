@@ -3,13 +3,15 @@ use executor_import::symmetric::runtime::symmetric_executor::{
     self, CallbackData, CallbackFunction,
 };
 pub use executor_import::symmetric::runtime::symmetric_executor::{
-    run, CallbackState, EventGenerator, EventSubscription,
+    cancel_task, run, CallbackRegistration, CallbackState, EventGenerator, EventSubscription,
 };
 use std::alloc::{self, Layout};
+pub use map::{Map, WitMap};
 pub use stream_import::symmetric::runtime::symmetric_stream;
 
 pub mod async_support;
 mod executor_import;
+mod map;
 mod stream_import;
 
 // Re-export `bitflags` so that we can reference it from macros.
@@ -19,6 +21,15 @@ pub use bitflags;
 
 pub struct EventSubscription2;
 pub struct EventGenerator2;
+
+/// Cancel a registration made by [`register`] or [`register_unique`], see
+/// `callback-registration.cancel`: returns the data pointer if the callback will
+/// not be called (the caller owns the data again), `None` if it ran to completion
+/// (returned ready) or runs on this thread right now.
+pub fn unregister<T>(registration: CallbackRegistration) -> Option<*mut T> {
+    // the handle is the data pointer, it is not owned by the executor
+    CallbackRegistration::cancel(registration).map(|data| data.take_handle() as *mut T)
+}
 
 pub fn register<T>(
     event: EventSubscription,
@@ -108,4 +119,121 @@ impl Drop for Cleanup {
             alloc::dealloc(self.ptr.as_ptr(), self.layout);
         }
     }
+}
+
+/// The memory of the arguments of an imported function. The generated code
+/// drops it after the call, also if the future of an async call is dropped (which
+/// cancels the call before, see `async_support::await_result`).
+#[derive(Default)]
+pub struct ArgumentBuffers(Vec<(*mut u8, Layout)>);
+
+// the memory is owned and only accessed to free it
+unsafe impl Send for ArgumentBuffers {}
+unsafe impl Sync for ArgumentBuffers {}
+
+impl ArgumentBuffers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes the ownership of `ptr`
+    ///
+    /// # Safety
+    ///
+    /// `ptr` was allocated by the global allocator with this layout.
+    pub unsafe fn push(&mut self, ptr: *mut u8, layout: Layout) {
+        self.0.push((ptr, layout));
+    }
+}
+
+impl Drop for ArgumentBuffers {
+    fn drop(&mut self) {
+        for (ptr, layout) in self.0.drain(..) {
+            unsafe { alloc::dealloc(ptr, layout) };
+        }
+    }
+}
+
+/// Lowering of the parameters of an imported function in the symmetric ABI
+/// passes borrowed pointers, the values must stay alive until the callee is
+/// done with them. This hands owned values over to `deallocate` (which frees
+/// them after the call), borrowed values just stay where they are.
+pub trait KeepAlive {
+    fn keep_alive(self, deallocate: &mut ArgumentBuffers) -> (*const u8, usize);
+}
+
+fn leak_boxed<T>(boxed: Box<[T]>, deallocate: &mut ArgumentBuffers) -> (*const u8, usize) {
+    let len = boxed.len();
+    let layout = Layout::for_value(&*boxed);
+    let ptr = Box::into_raw(boxed).cast::<u8>();
+    if layout.size() != 0 {
+        unsafe { deallocate.push(ptr, layout) };
+    }
+    (ptr, len)
+}
+
+impl KeepAlive for String {
+    fn keep_alive(self, deallocate: &mut ArgumentBuffers) -> (*const u8, usize) {
+        leak_boxed(self.into_bytes().into_boxed_slice(), deallocate)
+    }
+}
+
+impl<T> KeepAlive for Vec<T> {
+    fn keep_alive(self, deallocate: &mut ArgumentBuffers) -> (*const u8, usize) {
+        leak_boxed(self.into_boxed_slice(), deallocate)
+    }
+}
+
+impl<T> KeepAlive for Box<[T]> {
+    fn keep_alive(self, deallocate: &mut ArgumentBuffers) -> (*const u8, usize) {
+        leak_boxed(self, deallocate)
+    }
+}
+
+/// Values which stay where they are while borrowed.
+pub trait Borrowed {
+    fn ptr_len(&self) -> (*const u8, usize);
+}
+
+impl Borrowed for str {
+    fn ptr_len(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
+
+impl Borrowed for String {
+    fn ptr_len(&self) -> (*const u8, usize) {
+        (self.as_ptr(), self.len())
+    }
+}
+
+impl<T> Borrowed for [T] {
+    fn ptr_len(&self) -> (*const u8, usize) {
+        (self.as_ptr().cast(), self.len())
+    }
+}
+
+impl<T> Borrowed for Vec<T> {
+    fn ptr_len(&self) -> (*const u8, usize) {
+        (self.as_ptr().cast(), self.len())
+    }
+}
+
+impl<T: Borrowed + ?Sized> Borrowed for &T {
+    fn ptr_len(&self) -> (*const u8, usize) {
+        (**self).ptr_len()
+    }
+}
+
+impl<T: Borrowed + ?Sized> KeepAlive for &T {
+    fn keep_alive(self, _deallocate: &mut ArgumentBuffers) -> (*const u8, usize) {
+        self.ptr_len()
+    }
+}
+
+pub fn keep_alive<T: KeepAlive>(
+    value: T,
+    deallocate: &mut ArgumentBuffers,
+) -> (*const u8, usize) {
+    value.keep_alive(deallocate)
 }

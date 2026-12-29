@@ -45,10 +45,33 @@ uint8_t *wit_task_exit(struct wit_task *task, uint32_t code,
 uint8_t *wit_task_retptr(void);
 // Report the result of the current task to its caller (`task.return`)
 void wit_task_return(void);
+// End the current task without a result after it got EVENT_CANCEL (`task.cancel`)
+void wit_task_cancel(void);
 
 // Context slots of the current task (`context.get/set`)
 void *wit_task_context_get(uint32_t slot);
 void wit_task_context_set(uint32_t slot, void *value);
+
+// Backpressure: calls of the async exports of a component are delayed while
+// `count` isn't zero. Each component has its own instance.
+struct wit_queued_call;
+struct wit_backpressure {
+  size_t count;
+  struct wit_queued_call *first;
+};
+
+void wit_backpressure_inc(struct wit_backpressure *state);
+// Starts the delayed calls when the count reaches zero
+void wit_backpressure_dec(struct wit_backpressure *state);
+bool wit_backpressure_active(const struct wit_backpressure *state);
+// Delay a call. Either `start` (which calls the export and returns its callback
+// code) or `cancel` is called later on, both consume `args`. `retptr` and
+// `callback` are the arguments of `wit_task_enter` and `wit_task_exit`.
+//
+// Returns the event subscription for the caller.
+uint8_t *wit_backpressure_queue(struct wit_backpressure *state, void *args, uint8_t *retptr,
+                                uint32_t (*start)(void *args), void (*cancel)(void *args),
+                                uint32_t (*callback)(uint32_t, uintptr_t, uint32_t));
 
 // ---------------------------------------------------------------------------
 // Subtasks: calls of async imports
@@ -57,6 +80,9 @@ void wit_task_context_set(uint32_t slot, void *value);
 // Convert the event subscription returned by an async import (NULL if the
 // call has completed) into a subtask status.
 uint32_t wit_subtask_status(uint8_t *event_subscription);
+// Cancels the call (`cancel-task`), returns once the callee is done with it:
+// RETURNED (2) if the results have been written, RETURNED_CANCELLED (4)
+// otherwise.
 uint32_t wit_subtask_cancel(uint32_t subtask);
 void wit_subtask_drop(uint32_t subtask);
 
@@ -80,10 +106,13 @@ uintptr_t wit_stream_new(uintptr_t *writer);
 // Return waitable status codes (see `wit-bindgen c`), `elem_size` is the size
 // of one element, 0 for streams and futures without payload.
 uint32_t wit_stream_read(uintptr_t reader, void *buf, size_t amt, size_t elem_size, bool is_future);
-// `own` (can be NULL) is called for the elements copied to the reader, to
-// duplicate everything they refer to.
+// `own` (can be NULL) is called for a copy of the elements offered to the
+// reader, to duplicate everything they refer to (the reader owns what it
+// receives). `disown` releases such a copy again for the elements which were
+// not transferred.
 uint32_t wit_stream_write(uintptr_t writer, const void *buf, size_t amt, size_t elem_size,
-                          bool is_future, void (*own)(void *elems, size_t count));
+                          bool is_future, void (*own)(void *elems, size_t count),
+                          void (*disown)(void *elems, size_t count));
 uint32_t wit_stream_cancel_read(uintptr_t reader);
 uint32_t wit_stream_cancel_write(uintptr_t writer);
 void wit_stream_drop_readable(uintptr_t reader);

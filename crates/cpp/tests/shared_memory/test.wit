@@ -1,0 +1,31 @@
+package a:b@1.0.0;
+
+interface i {
+    resource r;
+    enum e { x }
+    record plain { a: u8, b: u64, c: s16 }
+    record item {
+        id: u32,
+        %string: string,
+        numbers: list<f64>,
+        %flags: list<bool>,
+        letter: char,
+        comment: option<string>,
+        nested: list<list<string>>,
+        plain: list<plain>,
+        outcome: result<u64, string>,
+        done: result,
+        failed: result<_, list<u16>>,
+        value: result<string>,
+    }
+
+    f: func(l: list<item>, n: u32) -> result<list<string>, string>;
+    g: async func(p: plain, l: list<item>) -> item;
+    h: async func(a: string, b: u32, c: string, d: u32, e: string);
+    unchanged: func(n: u32, r: borrow<r>) -> option<u32>;
+}
+
+world w {
+    import i;
+    export i;
+}

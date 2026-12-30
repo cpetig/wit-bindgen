@@ -1,0 +1,275 @@
+//! The `--shared-memory` option of the C++ and C generators: signatures, error messages and the
+//! checks of the runtime. Calling the generated functions needs a host providing
+//! `test:shm/exchange`, see <https://github.com/cpetig/wasm-shm-test>.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use wit_bindgen_core::{Files, WorldGenerator, wit_parser::Resolve};
+
+/// The parts of the interface which are used by the runtime
+const SHM: &str = "
+    package test:shm;
+    interface exchange {
+        resource address;
+        type bytes = u32;
+        record memory-area { addr: address, size: bytes }
+        flags attach-options { write, shared }
+        enum error { no-storage, busy, wrong-size, internal, read-only, overlap, out-of-range, empty }
+        record block-layout { size: bytes, valid: bytes, alignment: bytes, prefer-attach: bool }
+        resource memory-block {
+            constructor(size: bytes);
+            clone: func() -> memory-block;
+            attach: func(opt: attach-options) -> result<memory-area, error>;
+            detach: func(consumed: bytes);
+            minimum-size: func() -> bytes;
+            add-storage: static func(buffer: memory-area) -> result<_, error>;
+            lease: func() -> result<memory-block, error>;
+            layout: func() -> block-layout;
+            released: async func();
+            read: func(dest: memory-area) -> result<_, error>;
+        }
+        variant returned { in-place, other(memory-block), overflow(bytes) }
+    }
+";
+const WIT: &str = include_str!("shared_memory/test.wit");
+
+fn cpp(filter: &str) -> Box<dyn WorldGenerator> {
+    let mut opts = wit_bindgen_cpp::Opts::default();
+    opts.shared_memory = vec![filter.to_string()];
+    opts.build(None)
+}
+
+fn c_opts(filter: &str) -> wit_bindgen_c::Opts {
+    wit_bindgen_c::Opts {
+        shared_memory: vec![filter.to_string()],
+        ..Default::default()
+    }
+}
+
+fn generate(mut generator: Box<dyn WorldGenerator>, shm: &str, wit: &str) -> Result<Files, String> {
+    let mut resolve = Resolve::default();
+    if !shm.is_empty() {
+        resolve.push_str("shm.wit", shm).unwrap();
+    }
+    let pkg = resolve.push_str("test.wit", wit).unwrap();
+    let mut world = resolve.select_world(&[pkg], Some("w")).unwrap();
+    let mut files = Files::default();
+    generator.apply_resolve_options(&mut resolve, &mut world);
+    generator
+        .generate(&mut resolve, world, &mut files)
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(files)
+}
+
+fn header(files: &Files, name: &str) -> String {
+    let (_, contents) = files.iter().find(|(n, _)| *n == name).unwrap();
+    let text = String::from_utf8(contents.to_vec()).unwrap();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[track_caller]
+fn assert_contains(src: &str, expected: &[&str]) {
+    for expected in expected {
+        assert!(src.contains(expected), "`{expected}` not found in {src}");
+    }
+}
+
+#[test]
+fn signatures_cpp() {
+    let files = generate(cpp("all"), SHM, WIT).unwrap();
+    let src = header(&files, "w_cpp.h");
+    let item = "::flat_types::a_b_i_1_0_0::Item";
+    let result = "wit::flat::Result<wit::flat::List<wit::flat::String>, wit::flat::String>";
+    let shm = "::test::shm::exchange";
+    assert_contains(
+        &src,
+        &[
+            &format!(
+                "std::expected<{shm}::Block<{result}>, wit::shm::CallError> \
+                 F(const {shm}::Block<wit::flat::List<{item}>> & l, uint32_t n, \
+                 {shm}::Buffer & result_buffer);"
+            ),
+            &format!(
+                "std::expected<{shm}::Reply<{result}>, wit::shm::CallError> \
+                 F({shm}::Input<wit::flat::List<{item}>> l, uint32_t n, \
+                 {shm}::Output<{result}> result_buffer);"
+            ),
+            &format!("wit::Task<std::expected<{shm}::Block<{item}>, wit::shm::CallError>> G("),
+            "std::optional<uint32_t> Unchanged(uint32_t n, ",
+            "wit::flat::Result<void, void> done;",
+        ],
+    );
+    assert!(files.iter().any(|(name, _)| name == "wit_shm.h"));
+}
+
+#[test]
+fn signatures_c() {
+    let files = generate(c_opts("all").build(), SHM, WIT).unwrap();
+    let src = header(&files, "w.h");
+    assert_contains(
+        &src,
+        &[
+            "// The result is a block containing a `w_flat_result_list_string_string_t` \
+             extern void a_b_i_f(w_flat_list_a_b_i_1_0_0_item_borrow_t l, uint32_t n, \
+             a_b_i_borrow_memory_block_t result_buffer, a_b_i_returned_t *ret);",
+            "void exports_a_b_i_f(w_flat_list_a_b_i_1_0_0_item_borrow_t l, uint32_t n, ",
+            // more than four parameters are passed in a struct
+            "typedef struct a_b_i_h_args { w_flat_string_borrow_t a; uint32_t b; \
+             w_flat_string_borrow_t c; uint32_t d; w_flat_string_borrow_t e; } a_b_i_h_args_t;",
+            "bool a_b_i_unchanged(uint32_t n, a_b_i_borrow_r_t r, uint32_t *ret);",
+        ],
+    );
+}
+
+#[test]
+fn nothing_selected() {
+    let none = "package a:b@1.0.0; interface i { f: func(n: u32) -> u32; } world w { import i; }";
+    let files = generate(cpp("all"), SHM, none).unwrap();
+    assert!(!header(&files, "w_cpp.h").contains("shm"));
+    let files = generate(c_opts("all").build(), SHM, none).unwrap();
+    assert!(!header(&files, "w.h").contains("shm"));
+}
+
+#[test]
+fn errors() {
+    let wit =
+        |body: &str| format!("package a:b@1.0.0; interface i {{ {body} }} world w {{ import i; }}");
+    let handles = wit("resource r; f: func(l: list<own<r>>);");
+    let plain = wit("f: func(s: string);");
+    for (filter, shm, wit, expected) in [
+        ("all", SHM, &handles, "`own` inside of shared memory"),
+        (
+            "a:b/i@1.0.0#g",
+            SHM,
+            &plain,
+            "unused `shared_memory` selector",
+        ),
+        ("all", "", &plain, "test:shm/exchange"),
+    ] {
+        for generator in [cpp(filter), c_opts(filter).build()] {
+            let error = generate(generator, shm, wit).err().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+    let mut opts = wit_bindgen_cpp::Opts::default();
+    opts.shared_memory = vec!["all".to_string()];
+    opts.symmetric = true;
+    let error = generate(opts.build(None), SHM, &plain).err().unwrap();
+    assert!(error.contains("--symmetric"), "{error}");
+}
+
+fn write(files: &Files, dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, contents) in files.iter() {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+}
+
+fn run(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+/// Is the generated code free of warnings?
+#[test]
+fn compile_for_wasm() {
+    let Some(sdk) = std::env::var_os("WASI_SDK_PATH").map(PathBuf::from) else {
+        eprintln!("skipped: WASI_SDK_PATH isn't set");
+        return;
+    };
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let warnings = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"];
+    let dir = temp_dir("shared_memory_wasm_cpp");
+    write(&generate(cpp("all"), SHM, WIT).unwrap(), &dir);
+    run(Command::new(sdk.join("bin/wasm32-wasip2-clang++"))
+        .args(["-std=c++20", "-fno-exceptions", "-c"])
+        .args(warnings)
+        .arg("-I")
+        .arg(manifest.join("test_headers"))
+        .arg(dir.join("w.cpp"))
+        .arg("-o")
+        .arg(dir.join("w.o")));
+
+    let default = c_opts("all");
+    let unflattened = wit_bindgen_c::Opts {
+        no_sig_flattening: true,
+        ..default.clone()
+    };
+    for (name, opts) in [("c", default), ("c_unflattened", unflattened)] {
+        let dir = temp_dir(&format!("shared_memory_wasm_{name}"));
+        write(&generate(opts.build(), SHM, WIT).unwrap(), &dir);
+        run(Command::new(sdk.join("bin/wasm32-wasip2-clang"))
+            .args(["-Wc++-compat", "-c"])
+            .args(warnings)
+            .arg(dir.join("w.c"))
+            .arg("-o")
+            .arg(dir.join("w.o")));
+        // the header has to work with C++ as well
+        run(Command::new(sdk.join("bin/wasm32-wasip2-clang++"))
+            .args(["-fsyntax-only", "-x", "c++", "-include"])
+            .arg(dir.join("w.h"))
+            .args(warnings)
+            .arg("/dev/null"));
+    }
+}
+
+/// Damaged blocks, see `fuzz.cpp`. The runtime of C++ and C is compiled natively.
+#[test]
+fn damaged_blocks() {
+    if Command::new("clang++").arg("--version").output().is_err() {
+        eprintln!("skipped: there is no clang++");
+        return;
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = manifest.join("tests/shared_memory");
+    let dir = temp_dir("shared_memory_fuzz");
+    write(&generate(cpp("all"), SHM, WIT).unwrap(), &dir);
+    write(
+        &generate(c_opts("all").build(), SHM, WIT).unwrap(),
+        &dir.join("c"),
+    );
+    let sanitize = [
+        "-ffunction-sections",
+        "-g",
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+    ];
+    // attributes and casts of addresses are only meant for wasm
+    run(Command::new("clang")
+        .args(sanitize)
+        .args(["-w", "-c", "-I"])
+        .arg(&dir)
+        .arg(source.join("check.c"))
+        .arg("-o")
+        .arg(dir.join("check.o")));
+    run(Command::new("clang++")
+        .args(sanitize)
+        .args([
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-I",
+        ])
+        .arg(&dir)
+        .arg("-I")
+        .arg(manifest.join("test_headers"))
+        .arg(source.join("fuzz.cpp"))
+        .arg(dir.join("check.o"))
+        // everything calling the host
+        .arg("-Wl,--gc-sections")
+        .arg("-o")
+        .arg(dir.join("fuzz")));
+    run(&mut Command::new(dir.join("fuzz")));
+}

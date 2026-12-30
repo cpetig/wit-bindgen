@@ -24,6 +24,8 @@ use wit_bindgen_core::{
 };
 use wit_parser::TypeIdVisitor;
 
+mod shared_memory;
+
 pub const RESOURCE_IMPORT_BASE_CLASS_NAME: &str = "ResourceImportBase";
 pub const RESOURCE_EXPORT_BASE_CLASS_NAME: &str = "ResourceExportBase";
 pub const RESOURCE_TABLE_NAME: &str = "ResourceTable";
@@ -73,6 +75,7 @@ struct Includes {
     needs_span: bool,
     // needs wit types
     needs_wit: bool,
+    needs_wit_shm: bool,
     needs_memory: bool,
     needs_future: bool,
     needs_stream: bool,
@@ -95,6 +98,7 @@ impl Includes {
         self.needs_bit |= other.needs_bit;
         self.needs_span |= other.needs_span;
         self.needs_wit |= other.needs_wit;
+        self.needs_wit_shm |= other.needs_wit_shm;
         self.needs_memory |= other.needs_memory;
         self.needs_future |= other.needs_future;
         self.needs_stream |= other.needs_stream;
@@ -142,6 +146,10 @@ struct Cpp {
     // needed for symmetric disambiguation
     interface_prefixes: HashMap<(Direction, WorldKey), String>,
     import_prefix: Option<String>,
+
+    // state of the `shared_memory` option, its error is reported by `preprocess`
+    shared_memory: Option<wit_bindgen_core::shared_memory::SharedMemory>,
+    shared_memory_error: Option<anyhow::Error>,
 
     temp: usize,
 }
@@ -250,6 +258,18 @@ pub struct Opts {
     /// `k1=v1,k2=v2`.
     #[cfg_attr(feature = "clap", arg(long, value_parser = parse_with, value_delimiter = ','))]
     pub with: Vec<(String, String)>,
+
+    /// Pass lists and strings in shared memory blocks instead of copying them.
+    ///
+    /// Selects the functions: `all`, an interface (`a:b/c@1.0.0`) or a single
+    /// function (`a:b/c@1.0.0#d`), can be passed multiple times. This changes
+    /// the type of the component, so both sides have to select the same
+    /// functions, and it needs a host providing `test:shm/exchange`.
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_name = "SELECTOR", value_delimiter = ',')
+    )]
+    pub shared_memory: Vec<String>,
 
     /// Functions that are not using async will be using synchronous calls
     #[cfg_attr(feature = "clap", clap(flatten))]
@@ -626,6 +646,9 @@ impl Cpp {
         if self.dependencies.needs_wit {
             self.include("\"wit.h\"");
         }
+        if self.dependencies.needs_wit_shm {
+            self.include("\"wit_shm.h\"");
+        }
         if self.dependencies.needs_memory {
             self.include("<memory>");
         }
@@ -706,6 +729,9 @@ impl WorldGenerator for Cpp {
                 "`--async-api future` requires `--symmetric`: it is based on threads, \
                  which don't exist in components (use the default `--async-api coroutine`)"
             );
+        }
+        if let Some(error) = self.shared_memory_error.take() {
+            return Err(error);
         }
         let name = &resolve.worlds[world].name;
         self.world = name.to_string();
@@ -812,12 +838,19 @@ impl WorldGenerator for Cpp {
                         r#gen.generate_function(func, &TypeOwner::Interface(id), variant);
                     }
                 }
+                if full_name == wit_bindgen_core::shared_memory::EXCHANGE {
+                    self.define_shared_memory(&namespace, true);
+                }
                 self.finish_file(&namespace, store);
             }
             Some((_, val)) => {
                 let with_quotes = format!("\"{val}\"");
                 if !self.includes.contains(&with_quotes) {
                     self.includes.push(with_quotes);
+                }
+                if full_name == wit_bindgen_core::shared_memory::EXCHANGE {
+                    // the other file has to be generated with this option as well
+                    self.define_shared_memory(&[], false);
                 }
             }
         }
@@ -1097,10 +1130,26 @@ impl WorldGenerator for Cpp {
         if self.dependencies.needs_wit {
             files.push("wit.h", include_bytes!("../helper-types/wit.h"));
         }
+        if self.dependencies.needs_wit_shm {
+            files.push("wit_shm.h", include_bytes!("../helper-types/wit_shm.h"));
+        }
         Ok(())
     }
 
     fn apply_resolve_options(&mut self, resolve: &mut Resolve, world: &mut WorldId) {
+        let shared_memory = if self.opts.shared_memory.is_empty() {
+            Ok(None)
+        } else if self.opts.symmetric || self.opts.split_interfaces {
+            Err(anyhow::anyhow!(
+                "`--shared-memory` is not implemented for `--symmetric` and `--split-interfaces`"
+            ))
+        } else {
+            wit_bindgen_core::shared_memory::apply(&self.opts.shared_memory, resolve, *world)
+        };
+        match shared_memory {
+            Ok(state) => self.shared_memory = state,
+            Err(error) => self.shared_memory_error = Some(error),
+        }
         if self.opts.symmetric {
             let world = &resolve.worlds[*world];
             let exports: HashMap<&WorldKey, &wit_bindgen_core::wit_parser::WorldItem> =
@@ -1638,6 +1687,8 @@ impl CppInterfaceGenerator<'_> {
         {
             if matches!(is_drop, SpecialMethod::Allocate) {
                 res.result.push_str("Owned");
+            } else if let Some(ty) = self.shared_memory_result(func, abi_variant) {
+                res.result = ty;
             } else if let Some(ty) = &func.result {
                 res.result.push_str(
                     &(self.type_name(ty, outer_namespace, Flavor::Result(abi_variant))
@@ -1718,11 +1769,14 @@ impl CppInterfaceGenerator<'_> {
                     } else {
                         ""
                     };
-                res.arguments.push((
-                    to_c_ident(name),
-                    self.type_name(param, &res.namespace, Flavor::Argument(abi_variant))
-                        + is_pointer,
-                ));
+                let ty = match self.shared_memory_param(func, i, abi_variant) {
+                    Some(ty) => ty,
+                    None => {
+                        self.type_name(param, &res.namespace, Flavor::Argument(abi_variant))
+                            + is_pointer
+                    }
+                };
+                res.arguments.push((to_c_ident(name), ty));
             }
         }
         // default to non-const when exporting a method
@@ -2107,6 +2161,9 @@ impl CppInterfaceGenerator<'_> {
                     f.variant = variant;
                     f.needs_dealloc = needs_dealloc;
                     f.has_result = func.result.is_some();
+                    if !export {
+                        f.shared_memory_receive = f.r#gen.shared_memory_receive(func);
+                    }
                     let is_async = matches!(
                         variant,
                         AbiVariant::GuestImportAsync
@@ -3696,6 +3753,9 @@ struct FunctionBindgen<'a, 'b> {
     /// imported resources borrowed by the arguments of an export
     needs_borrowed_handles: bool,
     has_result: bool,
+    /// imported functions with a result in shared memory: the function which
+    /// converts the result of the host
+    shared_memory_receive: Option<String>,
     leak_on_insertion: Option<String>,
     return_pointer_area_size: ArchitectureSize,
     return_pointer_area_align: Alignment,
@@ -3757,10 +3817,17 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             needs_argument_buffers: false,
             needs_borrowed_handles: false,
             has_result: false,
+            shared_memory_receive: None,
             leak_on_insertion: None,
             return_pointer_area_size: Default::default(),
             return_pointer_area_align: Default::default(),
             async_keep_alive: Vec::new(),
+        }
+    }
+
+    fn receive_shared_memory(&self, operands: &mut [String]) {
+        if let (Some(receive), [returned]) = (&self.shared_memory_receive, operands) {
+            *returned = format!("{receive}(std::move({returned}))");
         }
     }
 
@@ -5143,7 +5210,8 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                 }
             }
             abi::Instruction::CallInterface { func, async_ } => {
-                // dbg!(func);
+                self.r#gen
+                    .shared_memory_arguments(func, self.variant, operands);
                 let (namespace, func_name_h) = self.r#gen.func_namespace_name(func, true, true);
                 if *async_ {
                     let sig =
@@ -5202,13 +5270,17 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                         }
                     } else if func.result.is_some() {
                         let ret = self.tmp();
-                        uwriteln!(self.src, "auto ret{ret} = co_await task{task_ret};");
+                        let result = self
+                            .r#gen
+                            .shared_memory_reply(func, format!("co_await task{task_ret}"));
+                        uwriteln!(self.src, "auto ret{ret} = {result};");
                         results.push(format!("ret{ret}"));
                     } else {
                         uwriteln!(self.src, "co_await task{task_ret};");
                     }
                 } else {
                     self.let_results(if func.result.is_some() { 1 } else { 0 }, results);
+                    let call_start = self.src.len();
                     if matches!(
                         func.kind,
                         FunctionKind::Method(_)
@@ -5234,7 +5306,10 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                             .collect::<Vec<_>>()
                             .join(", "),
                     );
-                    self.push_str(");\n");
+                    self.push_str(")");
+                    let call = self.src.as_mut_string().split_off(call_start);
+                    let call = self.r#gen.shared_memory_reply(func, call);
+                    uwriteln!(self.src, "{call};");
                 }
                 if self.needs_borrowed_handles {
                     // has to happen before the task returns
@@ -5285,6 +5360,7 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                 }
             }
             abi::Instruction::Return { amt, func } => {
+                self.receive_shared_memory(operands);
                 match amt {
                     0 => {}
                     _ => {
@@ -5507,6 +5583,7 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
             }
             abi::Instruction::AsyncTaskReturn { name, params } => match self.variant {
                 AbiVariant::GuestImport | AbiVariant::GuestImportAsync => {
+                    self.receive_shared_memory(operands);
                     if self.has_result && !operands.is_empty() {
                         uwriteln!(self.src, "co_return {};", operands[0]);
                     } else {

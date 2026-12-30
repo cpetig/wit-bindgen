@@ -69,7 +69,7 @@ pub struct RustWasm {
     stream_payloads: IndexMap<Option<Type>, String>,
 
     // state of the `shared_memory` option, its error is reported by `preprocess`
-    shared_memory: Option<shared_memory::SharedMemory>,
+    shared_memory: Option<wit_bindgen_core::shared_memory::SharedMemory>,
     shared_memory_error: Option<anyhow::Error>,
 }
 

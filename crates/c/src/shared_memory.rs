@@ -1,0 +1,543 @@
+//! The C specific part of the `--shared-memory` option, see [`wit_bindgen_core::shared_memory`]
+//! for the changes of the signatures and the layout.
+//!
+//! `shared_memory.h` and `shared_memory.c` are templates for the part of the runtime which doesn't
+//! depend on the types. This module adds a struct for each type and typed functions for each
+//! parameter and result. Calling a function of the runtime with a pointer to a different
+//! function type would be undefined (and traps in wasm), so `T_fill` passes the typed one along.
+
+use crate::{C, Enabled, InterfaceGenerator, interface_identifier, to_c_ident};
+use heck::*;
+use indexmap::IndexSet;
+use std::fmt::Write as _;
+use wit_bindgen_core::{
+    shared_memory::{EXCHANGE, SharedMemory, TypedFunction},
+    uwriteln,
+    wit_parser::*,
+};
+
+const HEADER: &str = include_str!("shared_memory.h");
+const SOURCE: &str = include_str!("shared_memory.c");
+
+/// Replaces `$w` (world), `$x` (host interface) and their upper case variants
+struct Names {
+    world: String,
+    exchange: String,
+}
+
+impl Names {
+    fn expand(&self, template: &str) -> String {
+        template
+            .replace("$w", &self.world)
+            .replace("$W", &self.world.to_shouty_snake_case())
+            .replace("$x", &self.exchange)
+            .replace("$X", &self.exchange.to_shouty_snake_case())
+    }
+}
+
+/// Generates the types and functions in the order of their dependencies
+struct Types<'a> {
+    state: &'a SharedMemory,
+    names: Names,
+    autodrop: bool,
+    defined: IndexSet<String>,
+    header: String,
+    source: String,
+}
+
+impl Types<'_> {
+    /// Name of a type without the prefix and the `_t` suffix. The number of components of each
+    /// constructor is fixed, so this is unique.
+    fn name(&self, ty: &Type) -> String {
+        name(self.state, ty)
+    }
+
+    fn c_type(&self, ty: &Type) -> String {
+        c_type(self.state, &self.names.world, ty)
+    }
+
+    /// The function which checks a value, `NULL` if this isn't necessary
+    fn check(&self, ty: &Type) -> String {
+        if self.state.always_valid(ty) {
+            "NULL".to_string()
+        } else {
+            format!("{}_flat_{}_check", self.names.world, self.name(ty))
+        }
+    }
+
+    fn define(&mut self, ty: &Type) {
+        let state = self.state;
+        let Type::Id(id) = ty else { return };
+        let prefix = format!("{}_flat_{}", self.names.world, self.name(ty));
+        match &state.resolve.types[*id].kind {
+            TypeDefKind::Type(ty) => self.define(ty),
+            TypeDefKind::List(element) => {
+                self.define(element);
+                if self.defined.insert(prefix.clone()) {
+                    self.define_list(&prefix, element);
+                }
+            }
+            TypeDefKind::Option(payload) => {
+                self.define(payload);
+                if self.defined.insert(prefix.clone()) {
+                    let c_type = self.c_type(payload);
+                    let _ = write!(
+                        self.header,
+                        "
+typedef struct {prefix}_t {{
+  bool is_some;
+  {c_type} val;
+}} {prefix}_t;
+"
+                    );
+                    let some = self.check_field(&prefix, "val", payload);
+                    self.define_check(ty, &prefix, &format!("*p == 0 || (*p == 1 && {some})"));
+                }
+            }
+            TypeDefKind::Result(r) => {
+                r.ok.iter().chain(&r.err).for_each(|ty| self.define(ty));
+                if self.defined.insert(prefix.clone()) {
+                    self.define_result(ty, &prefix, r);
+                }
+            }
+            TypeDefKind::Record(record) => {
+                record.fields.iter().for_each(|f| self.define(&f.ty));
+                if self.defined.insert(prefix.clone()) {
+                    let _ = writeln!(self.header, "\ntypedef struct {prefix}_t {{");
+                    for f in record.fields.iter() {
+                        let (c_type, field) = (self.c_type(&f.ty), to_c_ident(&f.name));
+                        for line in f.docs.contents.iter().flat_map(|d| d.trim().lines()) {
+                            let _ = writeln!(self.header, "  // {line}");
+                        }
+                        let _ = writeln!(self.header, "  {c_type} {field};");
+                    }
+                    let _ = writeln!(self.header, "}} {prefix}_t;");
+                    let checks: Vec<String> = (record.fields.iter())
+                        .filter(|f| !state.always_valid(&f.ty))
+                        .map(|f| self.check_field(&prefix, &to_c_ident(&f.name), &f.ty))
+                        .collect();
+                    self.define_check(ty, &prefix, &checks.join(" &&\n    "));
+                }
+            }
+            _ => unreachable!("rejected by check_supported"),
+        }
+    }
+
+    fn check_field(&self, prefix: &str, field: &str, ty: &Type) -> String {
+        match self.check(ty).as_str() {
+            "NULL" => "true".to_string(),
+            check => format!("{check}(checker, p + offsetof({prefix}_t, {field}))"),
+        }
+    }
+
+    fn define_check(&mut self, ty: &Type, prefix: &str, condition: &str) {
+        let (size, align) = self.state.size_align(ty);
+        let _ = writeln!(
+            self.source,
+            "\n_Static_assert(sizeof({prefix}_t) == {size} && _Alignof({prefix}_t) == {align}, \"layout of the canonical ABI\");"
+        );
+        if !self.state.always_valid(ty) {
+            let world = &self.names.world;
+            // the parameter is unused by a result without any payload
+            let _ = write!(
+                self.source,
+                "
+static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
+  (void) checker;
+  return {condition};
+}}
+"
+            );
+        }
+    }
+
+    fn define_list(&mut self, prefix: &str, element: &Type) {
+        let world = &self.names.world;
+        let c_type = self.c_type(element);
+        let check = self.check(element);
+        let _ = write!(
+            self.header,
+            "
+typedef struct {prefix}_t {{
+  uint32_t offset;
+  uint32_t len;
+}} {prefix}_t;
+
+static inline const {c_type} *{prefix}_data(const {prefix}_t *list) {{
+  return (const {c_type} *) (const void *) ((const uint8_t *) list + list->offset);
+}}
+// Returns the elements to fill in, NULL if the buffer is too small
+static inline {c_type} *{prefix}_allocate({world}_shm_writer_t *writer, {prefix}_t *list, size_t count) {{
+  return ({c_type} *) {world}_shm_allocate(writer, list, count, sizeof({c_type}), __alignof__({c_type}));
+}}
+"
+        );
+        if !matches!(element, Type::Id(_) | Type::String) {
+            let _ = writeln!(
+                self.header,
+                "bool {prefix}_copy({world}_shm_writer_t *writer, {prefix}_t *list, const {c_type} *data, size_t count);"
+            );
+            let _ = write!(
+                self.source,
+                "
+bool {prefix}_copy({world}_shm_writer_t *writer, {prefix}_t *list, const {c_type} *data, size_t count) {{
+  {c_type} *dest = {prefix}_allocate(writer, list, count);
+  if (dest != NULL && count > 0) {{
+    memcpy(dest, data, count * sizeof({c_type}));
+  }}
+  return dest != NULL;
+}}
+"
+            );
+        }
+        let _ = write!(
+            self.source,
+            "
+static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
+  return {world}_shm_check_list(checker, p, sizeof({c_type}), _Alignof({c_type}), {check});
+}}
+"
+        );
+    }
+
+    fn define_result(&mut self, ty: &Type, prefix: &str, r: &Result_) {
+        let _ = writeln!(
+            self.header,
+            "\ntypedef struct {prefix}_t {{\n  bool is_err;"
+        );
+        if r.ok.is_some() || r.err.is_some() {
+            let _ = writeln!(self.header, "  union {{");
+            for (name, payload) in [("ok", &r.ok), ("err", &r.err)] {
+                if let Some(ty) = payload {
+                    let _ = writeln!(self.header, "    {} {name};", self.c_type(ty));
+                }
+            }
+            let _ = writeln!(self.header, "  }} val;");
+        }
+        let _ = writeln!(self.header, "}} {prefix}_t;");
+        let case = |name, payload: &Option<Type>| match payload {
+            Some(ty) => self.check_field(prefix, name, ty),
+            None => "true".to_string(),
+        };
+        let (ok, err) = (case("val.ok", &r.ok), case("val.err", &r.err));
+        let condition = format!("*p == 0 ? {ok} : (*p == 1 && {err})");
+        self.define_check(ty, prefix, &condition);
+    }
+
+    /// Functions for a type which is the contents of a whole block
+    fn define_root(&mut self, ty: &Type) {
+        self.define(ty);
+        let prefix = format!("{}_flat_{}", self.names.world, self.name(ty));
+        if !self.defined.insert(format!("{prefix} root")) {
+            return;
+        }
+        let check = self.check(ty);
+        let expand = |template: &str| {
+            (self.names.expand(template))
+                .replace("$T", &prefix)
+                .replace("$CHECK", &check)
+        };
+        let mut functions: Vec<(&str, &str, &str)> = vec![
+            (
+                "// Not copying the contents: keep an argument after the call, or pass it on\n",
+                "$T_block_t $T_clone($T_borrow_t block)",
+                "$T_block_t result = { $x_method_memory_block_clone(($x_borrow_memory_block_t) { block.__handle }).__handle };
+  return result;",
+            ),
+            (
+                "",
+                "void $T_drop($T_block_t block)",
+                "$x_memory_block_drop_own(($x_own_memory_block_t) { block.__handle });",
+            ),
+            (
+                "",
+                "$T_borrow_t $T_borrow($T_block_t block)",
+                "return ($T_borrow_t) { block.__handle };",
+            ),
+            (
+                "// Attach (or copy) the contents and check them, end the access with `$w_shm_close`.
+// There is nothing to close after an error.\n",
+                "$w_shm_status_t $T_read($T_borrow_t block, $w_shm_reader_t *reader, const $T_t **value)",
+                "const void *start;
+  $w_shm_status_t status = $w_shm_read(($x_borrow_memory_block_t) { block.__handle }, reader, &start, sizeof($T_t), _Alignof($T_t), $CHECK);
+  *value = (const $T_t *) start;
+  return status;",
+            ),
+            (
+                "// Start to write a value to the buffer, end this with `$T_publish`\n",
+                "$w_shm_status_t $T_create($w_shm_writer_t *writer, $x_borrow_memory_block_t buffer, $T_t **value)",
+                "void *start;
+  $w_shm_status_t status = $w_shm_create(writer, buffer, &start, sizeof($T_t), _Alignof($T_t));
+  *value = ($T_t *) start;
+  return status;",
+            ),
+            (
+                "// The buffer can be used again once the block (and all of its clones) is dropped\n",
+                "$w_shm_status_t $T_publish($w_shm_writer_t *writer, $T_block_t *block)",
+                "$x_own_memory_block_t lease = { 0 };
+  $w_shm_status_t status = $w_shm_publish(writer, &lease);
+  block->__handle = lease.__handle;
+  return status;",
+            ),
+            (
+                "// The result of an imported function which got this buffer. `required` is the sufficient size
+// after $W_SHM_OVERFLOW, it can be NULL.\n",
+                "$w_shm_status_t $T_receive($x_borrow_memory_block_t buffer, const $x_returned_t *returned, $T_block_t *block, uint32_t *required)",
+                "$x_own_memory_block_t result = { 0 };
+  $w_shm_status_t status = $w_shm_receive(buffer, returned, &result, required);
+  block->__handle = result.__handle;
+  return status;",
+            ),
+            (
+                "// The result of an exported function. If the buffer of the caller is too small `fill` is called
+// again with larger ones, so it should only write the value and do nothing else. It
+// returns false to give up. `ret` isn't changed after an error.\n",
+                "$w_shm_status_t $T_fill($x_borrow_memory_block_t buffer, bool (*fill)($w_shm_writer_t *writer, $T_t *value, void *context), void *context, $x_returned_t *ret)",
+                "$T_fill_context_t typed = { fill, context };
+  return $w_shm_reply(buffer, sizeof($T_t), _Alignof($T_t), $T_fill_typed, &typed, ret);",
+            ),
+            (
+                "// Return an existing block as the result of an exported function\n",
+                "void $T_forward($T_block_t block, $x_returned_t *ret)",
+                "ret->tag = $X_RETURNED_OTHER;
+  ret->val.other.__handle = block.__handle;",
+            ),
+        ];
+        if !self.autodrop {
+            functions.insert(
+                2,
+                (
+                    "// Required for each argument of an exported function\n",
+                    "void $T_drop_borrow($T_borrow_t block)",
+                    "$x_memory_block_drop_borrow(($x_borrow_memory_block_t) { block.__handle });",
+                ),
+            );
+        }
+        let mut header = expand(
+            "
+// A block containing a `$T_t`
+typedef struct $T_block_t {
+  int32_t __handle;
+} $T_block_t;
+
+typedef struct $T_borrow_t {
+  int32_t __handle;
+} $T_borrow_t;
+
+",
+        );
+        let mut source = expand(
+            "
+typedef struct {
+  bool (*fill)($w_shm_writer_t *writer, $T_t *value, void *context);
+  void *context;
+} $T_fill_context_t;
+
+static bool $T_fill_typed($w_shm_writer_t *writer, void *value, void *context) {
+  $T_fill_context_t *typed = ($T_fill_context_t *) context;
+  return typed->fill(writer, ($T_t *) value, typed->context);
+}
+",
+        );
+        for (docs, signature, body) in functions {
+            header.push_str(&expand(&format!("{docs}{signature};\n")));
+            source.push_str(&expand(&format!("\n{signature} {{\n  {body}\n}}\n")));
+        }
+        self.header.push_str(&header);
+        self.source.push_str(&source);
+    }
+}
+
+fn name(state: &SharedMemory, ty: &Type) -> String {
+    let optional = |ty: &Option<Type>| match ty {
+        Some(ty) => name(state, ty),
+        None => "void".to_string(),
+    };
+    match ty {
+        Type::Bool => "bool".into(),
+        Type::U8 => "u8".into(),
+        Type::U16 => "u16".into(),
+        Type::U32 => "u32".into(),
+        Type::U64 => "u64".into(),
+        Type::S8 => "s8".into(),
+        Type::S16 => "s16".into(),
+        Type::S32 => "s32".into(),
+        Type::S64 => "s64".into(),
+        Type::F32 => "f32".into(),
+        Type::F64 => "f64".into(),
+        Type::Char => "char".into(),
+        Type::String => "string".into(),
+        Type::ErrorContext => unreachable!("rejected by check_supported"),
+        Type::Id(id) => match &state.resolve.types[*id].kind {
+            TypeDefKind::Type(ty) => name(state, ty),
+            TypeDefKind::List(ty) => format!("list_{}", name(state, ty)),
+            TypeDefKind::Option(ty) => format!("option_{}", name(state, ty)),
+            TypeDefKind::Result(r) => {
+                format!("result_{}_{}", optional(&r.ok), optional(&r.err))
+            }
+            TypeDefKind::Record(_) => {
+                let name = state.resolve.types[*id].name.as_ref().unwrap();
+                format!("{}_{}", state.record_module(*id), name.to_snake_case())
+            }
+            _ => unreachable!("rejected by check_supported"),
+        },
+    }
+}
+
+fn c_type(state: &SharedMemory, world: &str, ty: &Type) -> String {
+    match ty {
+        Type::Bool => "bool".into(),
+        Type::U8 => "uint8_t".into(),
+        Type::U16 => "uint16_t".into(),
+        Type::U32 | Type::Char => "uint32_t".into(),
+        Type::U64 => "uint64_t".into(),
+        Type::S8 => "int8_t".into(),
+        Type::S16 => "int16_t".into(),
+        Type::S32 => "int32_t".into(),
+        Type::S64 => "int64_t".into(),
+        Type::F32 => "float".into(),
+        Type::F64 => "double".into(),
+        Type::Id(id) => match &state.resolve.types[*id].kind {
+            TypeDefKind::Type(ty) => c_type(state, world, ty),
+            _ => format!("{world}_flat_{}_t", name(state, ty)),
+        },
+        _ => format!("{world}_flat_{}_t", name(state, ty)),
+    }
+}
+
+/// The host interface can return its errors in two ways
+fn host_functions(sig_flattening: bool) -> String {
+    let mut result = String::new();
+    for (name, function, params, args, output) in [
+        (
+            "attach",
+            "$x_method_memory_block_attach",
+            "$x_borrow_memory_block_t block, $x_attach_options_t options, $x_memory_area_t *ret",
+            "block, options",
+            Some("$x_result_memory_area_error_t"),
+        ),
+        (
+            "add_storage",
+            "$x_static_memory_block_add_storage",
+            "$x_memory_area_t *area",
+            "area",
+            None,
+        ),
+        (
+            "lease",
+            "$x_method_memory_block_lease",
+            "$x_borrow_memory_block_t block, $x_own_memory_block_t *ret",
+            "block",
+            Some("$x_result_own_memory_block_error_t"),
+        ),
+        (
+            "read",
+            "$x_method_memory_block_read",
+            "$x_borrow_memory_block_t block, $x_memory_area_t *area",
+            "block, area",
+            None,
+        ),
+    ] {
+        let body = if sig_flattening {
+            let ret = if output.is_some() { ", ret" } else { "" };
+            format!(
+                "$x_error_t error;
+  return {function}({args}{ret}, &error) ? $W_SHM_OK : $W_SHM_HOST_ERROR(error);"
+            )
+        } else {
+            let ty = output.unwrap_or("$x_result_void_error_t");
+            let ok = if output.is_some() {
+                "  *ret = result.val.ok;\n"
+            } else {
+                ""
+            };
+            format!(
+                "{ty} result;
+  {function}({args}, &result);
+  if (result.is_err) {{
+    return $W_SHM_HOST_ERROR(result.val.err);
+  }}
+{ok}  return $W_SHM_OK;"
+            )
+        };
+        result.push_str(&format!(
+            "
+__attribute__((unused))
+static $w_shm_status_t $w_shm_host_{name}({params}) {{
+  {body}
+}}
+"
+        ));
+    }
+    result
+}
+
+impl C {
+    /// Everything which depends on the host interface, called after its definition
+    pub(crate) fn define_shared_memory(&mut self, resolve: &Resolve, key: &WorldKey) {
+        let Some(state) = &self.shared_memory else {
+            return;
+        };
+        let names = Names {
+            world: self.world.to_snake_case(),
+            exchange: interface_identifier(key, resolve, false, &self.renamed_interfaces),
+        };
+        let mut types = Types {
+            state,
+            autodrop: self.opts.autodrop_borrows == Enabled::Yes,
+            defined: Default::default(),
+            header: names.expand(HEADER),
+            source: names.expand(&host_functions(!self.opts.no_sig_flattening)),
+            names,
+        };
+        types.source.push_str(&types.names.expand(SOURCE));
+        for ty in state.block_types() {
+            types.define_root(&ty);
+        }
+        let Types { header, source, .. } = types;
+        self.src.h_defs(&header);
+        self.src.c_helpers(&source);
+        self.c_include("<string.h>");
+    }
+}
+
+impl InterfaceGenerator<'_> {
+    pub(crate) fn typed_function(&self, func: &Function) -> Option<TypedFunction> {
+        let state = self.r#gen.shared_memory.as_ref()?;
+        let (_, key) = self.interface?;
+        state.function(self.resolve, Some(key), func).cloned()
+    }
+
+    /// C type of a parameter which is passed in shared memory
+    pub(crate) fn shared_memory_param(&self, func: &Function, index: usize) -> Option<String> {
+        let typed = self.typed_function(func)?;
+        let ty = (*typed.params.get(index)?)?;
+        let state = self.r#gen.shared_memory.as_ref().unwrap();
+        Some(format!(
+            "{}_flat_{}_borrow_t",
+            self.r#gen.world.to_snake_case(),
+            name(state, &ty)
+        ))
+    }
+
+    /// The type of the result isn't part of the signature
+    pub(crate) fn shared_memory_docs(&mut self, func: &Function) {
+        let Some(TypedFunction {
+            result: Some(ty), ..
+        }) = self.typed_function(func)
+        else {
+            return;
+        };
+        let state = self.r#gen.shared_memory.as_ref().unwrap();
+        let ty = c_type(state, &self.r#gen.world.to_snake_case(), &ty);
+        uwriteln!(
+            self.src.h_fns,
+            "// The result is a block containing a `{ty}`"
+        );
+    }
+}
+
+/// Is this the interface which has to precede [`C::define_shared_memory`]?
+pub(crate) fn is_exchange(resolve: &Resolve, id: InterfaceId) -> bool {
+    resolve.id_of(id).as_deref() == Some(EXCHANGE)
+}

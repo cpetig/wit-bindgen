@@ -13,6 +13,7 @@ pub use types::{TypeInfo, Types};
 mod path;
 pub use path::name_package_module;
 mod async_;
+pub mod shared_memory;
 pub mod symmetric;
 pub use async_::AsyncFilterSet;
 mod chainable_method;

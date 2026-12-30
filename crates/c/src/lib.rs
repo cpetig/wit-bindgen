@@ -1,4 +1,5 @@
 pub mod component_type_object;
+mod shared_memory;
 
 use anyhow::Result;
 use heck::*;
@@ -42,6 +43,10 @@ struct C {
     type_names: HashMap<TypeId, String>,
     resources: HashMap<TypeId, ResourceInfo>,
     futures: IndexSet<TypeId>,
+
+    // state of the `shared_memory` option, its error is reported by `preprocess`
+    shared_memory: Option<wit_bindgen_core::shared_memory::SharedMemory>,
+    shared_memory_error: Option<anyhow::Error>,
 }
 
 #[derive(Default)]
@@ -145,6 +150,18 @@ pub struct Opts {
     /// `k1=v1,k2=v2`.
     #[cfg_attr(feature = "clap", arg(long, value_parser = parse_with, value_delimiter = ','))]
     pub with: Vec<(String, String)>,
+
+    /// Pass lists and strings in shared memory blocks instead of copying them.
+    ///
+    /// Selects the functions: `all`, an interface (`a:b/c@1.0.0`) or a single
+    /// function (`a:b/c@1.0.0#d`), can be passed multiple times. This changes
+    /// the type of the component, so both sides have to select the same
+    /// functions, and it needs a host providing `test:shm/exchange`.
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_name = "SELECTOR", value_delimiter = ',')
+    )]
+    pub shared_memory: Vec<String>,
 }
 
 #[cfg(feature = "clap")]
@@ -197,7 +214,26 @@ enum Scalar {
 }
 
 impl WorldGenerator for C {
+    fn apply_resolve_options(&mut self, resolve: &mut Resolve, world: &mut WorldId) {
+        let shared_memory = if self.opts.shared_memory.is_empty() {
+            Ok(None)
+        } else if self.opts.symmetric || self.opts.no_helpers {
+            Err(anyhow::anyhow!(
+                "`--shared-memory` is not implemented for `--symmetric` and needs the helper functions"
+            ))
+        } else {
+            wit_bindgen_core::shared_memory::apply(&self.opts.shared_memory, resolve, *world)
+        };
+        match shared_memory {
+            Ok(state) => self.shared_memory = state,
+            Err(error) => self.shared_memory_error = Some(error),
+        }
+    }
+
     fn preprocess(&mut self, resolve: &Resolve, world: WorldId) -> Result<()> {
+        if let Some(error) = self.shared_memory_error.take() {
+            return Err(error);
+        }
         self.world = self
             .opts
             .rename_world
@@ -272,6 +308,9 @@ impl WorldGenerator for C {
             r#gen.r#gen.src.append(&r#gen.src);
         }
 
+        if shared_memory::is_exchange(resolve, id) {
+            self.define_shared_memory(resolve, name);
+        }
         Ok(())
     }
 
@@ -2572,6 +2611,7 @@ impl InterfaceGenerator<'_> {
 
         // Print the public facing signature into the header, and since that's
         // what we are defining also print it into the C file.
+        self.shared_memory_docs(func);
         self.src.h_fns("extern ");
         let c_sig = self.print_sig(interface_name, func, &sig, async_);
         self.src.c_adapters("\n");
@@ -2733,6 +2773,7 @@ impl InterfaceGenerator<'_> {
 
         // Print the actual header for this function into the header file, and
         // it's what we'll be calling.
+        self.shared_memory_docs(func);
         let h_sig = self.print_sig(interface_name, func, &sig, async_);
         // The name users define (and call for `_callback`/`_return`), as
         // opposed to the name of the raw ABI function generated below.
@@ -3078,7 +3119,10 @@ void {fn_name}_return({return_ty}) {{
             } else {
                 (ty, to_c_ident(name))
             };
-            self.print_ty(SourceType::HFns, print_ty);
+            match self.shared_memory_param(func, i) {
+                Some(ty) => self.src.h_fns(&ty),
+                None => self.print_ty(SourceType::HFns, print_ty),
+            }
             self.src.h_fns(" ");
             if pointer {
                 self.src.h_fns("*");
@@ -3103,6 +3147,7 @@ void {fn_name}_return({return_ty}) {{
                 [Param { name: _, ty, .. }] => {
                     printed = true;
                     let name = "arg".to_string();
+                    // a memory block is never indirect
                     self.print_ty(SourceType::HFns, ty);
                     self.src.h_fns(" *");
                     self.src.h_fns(&name);
@@ -3112,7 +3157,14 @@ void {fn_name}_return({return_ty}) {{
                     printed = true;
                     let names = multiple
                         .iter()
-                        .map(|Param { name, ty, .. }| (to_c_ident(name), self.r#gen.type_name(ty)))
+                        .enumerate()
+                        .map(|(i, Param { name, ty, .. })| {
+                            let ty = match self.shared_memory_param(func, i) {
+                                Some(ty) => ty,
+                                None => self.r#gen.type_name(ty),
+                            };
+                            (to_c_ident(name), ty)
+                        })
                         .collect::<Vec<_>>();
                     uwriteln!(self.src.h_defs, "typedef struct {c_func_name}_args {{");
                     for (name, ty) in names {
@@ -3124,14 +3176,17 @@ void {fn_name}_return({return_ty}) {{
                 }
             }
         } else {
-            for Param { name, ty, .. } in func.params.iter() {
+            for (i, Param { name, ty, .. }) in func.params.iter().enumerate() {
                 let name = to_c_ident(name);
                 if printed {
                     self.src.h_fns(", ");
                 } else {
                     printed = true;
                 }
-                self.print_ty(SourceType::HFns, ty);
+                match self.shared_memory_param(func, i) {
+                    Some(ty) => self.src.h_fns(&ty),
+                    None => self.print_ty(SourceType::HFns, ty),
+                }
                 self.src.h_fns(" ");
                 self.src.h_fns(&name);
                 params.push((false, name));
@@ -4655,6 +4710,11 @@ impl Bindgen for FunctionBindgen<'_, '_> {
 
             Instruction::CallInterface { func, async_ } => {
                 let mut args = String::new();
+                for (i, op) in operands.iter_mut().enumerate() {
+                    if let Some(ty) = self.r#gen.shared_memory_param(func, i) {
+                        *op = format!("({ty}) {{ ({op}).__handle }}");
+                    }
+                }
                 for (i, (op, (byref, _))) in operands.iter().zip(&self.sig.params).enumerate() {
                     if i > 0 {
                         args.push_str(", ");

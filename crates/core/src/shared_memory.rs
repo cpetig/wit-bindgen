@@ -1,0 +1,469 @@
+//! Pass values in shared memory blocks instead of copying them between linear memories.
+//!
+//! This is the language independent part of the `shared_memory` option of the generators. For the
+//! selected functions every parameter containing a `list` or `string` becomes a
+//! `borrow<memory-block>`. A result containing one is written into a buffer lent by the caller as
+//! the last argument, or the callee returns a different block, or the required size if it doesn't
+//! fit (see `returned` in the WIT):
+//!
+//! ```wit
+//! process: func(readings: list<reading>, limit: u32) -> list<string>;
+//! // becomes
+//! process: func(readings: borrow<memory-block>, limit: u32,
+//!     result-buffer: borrow<memory-block>) -> returned;
+//! ```
+//!
+//! The generators for Rust, C and C++ print types and functions on top of the changed
+//! signatures, see the module of the same name in each of them.
+//!
+//! The component model doesn't have a canonical option for this (yet), so [`apply`] changes the
+//! signatures in the `Resolve` before anything gets generated. As a consequence the type of the
+//! component changes: both sides have to select the same functions, otherwise they don't compose.
+//!
+//! Inside of a block values are laid out as by the canonical ABI (with 32 bit pointers), except
+//! that the pointers of lists and strings are relative to their own position. The data of
+//! different lists must not overlap, and the pointer of an empty one is ignored. The crate `flat`
+//! has the types to access this layout in Rust.
+
+use crate::{dealias, wit_parser::*};
+use anyhow::{Result, anyhow, bail};
+use heck::*;
+use indexmap::IndexSet;
+use std::collections::{HashMap, HashSet};
+
+/// The host interface providing `memory-block`
+pub const EXCHANGE: &str = "test:shm/exchange";
+const BLOCK: &str = "memory-block";
+const RETURNED: &str = "returned";
+
+/// Original types of a function which uses shared memory
+#[derive(Clone)]
+pub struct TypedFunction {
+    /// `Some` for each parameter passed in a memory block (without the result buffer)
+    pub params: Vec<Option<Type>>,
+    pub result: Option<Type>,
+}
+
+impl TypedFunction {
+    /// Is this parameter of the changed signature the buffer for the result?
+    pub fn is_result_buffer(&self, param: usize) -> bool {
+        self.result.is_some() && param == self.params.len()
+    }
+}
+
+pub struct SharedMemory {
+    /// by interface and function name
+    funcs: HashMap<(String, String), TypedFunction>,
+    /// unmodified copy, the types above refer to it
+    pub resolve: Resolve,
+    /// records which need a flat counterpart, sorted: a record follows the ones it contains
+    pub records: IndexSet<TypeId>,
+}
+
+/// Change the signatures of the functions selected by `filters`: "all", interfaces
+/// (`a:b/c@1.0.0`) or single functions (`a:b/c@1.0.0#d`). `None` if there is nothing to do.
+pub fn apply(
+    filters: &[String],
+    resolve: &mut Resolve,
+    world: WorldId,
+) -> Result<Option<SharedMemory>> {
+    if filters.is_empty() {
+        return Ok(None);
+    }
+    let exchange = resolve
+        .interfaces
+        .iter()
+        .map(|(id, _)| id)
+        .find(|id| resolve.id_of(*id).as_deref() == Some(EXCHANGE))
+        .ok_or_else(|| {
+            anyhow!(
+                "the `shared_memory` option needs the interface `{EXCHANGE}`, \
+                 add its package to the WIT dependencies"
+            )
+        })?;
+    let find = |name: &str| {
+        let types = &resolve.interfaces[exchange].types;
+        (types.get(name).copied()).ok_or_else(|| anyhow!("`{EXCHANGE}` doesn't define `{name}`"))
+    };
+    let (block, returned) = (find(BLOCK)?, find(RETURNED)?);
+
+    let mut state = SharedMemory {
+        funcs: HashMap::new(),
+        resolve: resolve.clone(),
+        records: IndexSet::new(),
+    };
+    let mut used = HashSet::new();
+    let mut selects = |interface: &str, func: &str| {
+        let full = format!("{interface}#{func}");
+        let mut selected = false;
+        for (i, filter) in filters.iter().enumerate() {
+            if filter == "all" || filter == interface || *filter == full {
+                used.insert(i);
+                selected = true;
+            }
+        }
+        selected
+    };
+
+    let items: Vec<(WorldKey, InterfaceId)> = {
+        let world = &resolve.worlds[world];
+        let mut seen = HashSet::new();
+        (world.imports.iter().chain(world.exports.iter()))
+            .filter_map(|(key, item)| match item {
+                WorldItem::Interface { id, .. } => Some((key.clone(), *id)),
+                WorldItem::Function(_) | WorldItem::Type { .. } => None,
+            })
+            // an interface can be both imported and exported
+            .filter(|(_, id)| *id != exchange && seen.insert(*id))
+            .collect()
+    };
+    let mut changed = HashSet::new();
+    for (key, id) in items {
+        let interface = resolve.name_world_key(&key);
+        // one type for the whole interface
+        let mut borrow = None;
+        let names: Vec<String> = resolve.interfaces[id].functions.keys().cloned().collect();
+        for name in names {
+            if !selects(&interface, &name) {
+                continue;
+            }
+            let func = &state.resolve.interfaces[id].functions[&name];
+            let typed = state
+                .typed_function(func)
+                .map_err(|e| e.context(format!("`{interface}#{name}` can't use shared memory")))?;
+            let Some(typed) = typed else { continue };
+            for ty in typed.params.iter().chain([&typed.result]).flatten() {
+                collect_records(&state.resolve, ty, &mut state.records);
+            }
+            let borrow = match borrow {
+                Some(borrow) => borrow,
+                None => {
+                    let block = import_type(resolve, id, BLOCK, block)?;
+                    let handle = anonymous(TypeDefKind::Handle(Handle::Borrow(block)));
+                    *borrow.insert(Type::Id(resolve.types.alloc(handle)))
+                }
+            };
+            let returned = match typed.result {
+                Some(_) => Some(import_type(resolve, id, RETURNED, returned)?),
+                None => None,
+            };
+            rewrite(resolve, id, &name, &typed, borrow, returned);
+            changed.insert(id);
+            state.funcs.insert((interface.clone(), name), typed);
+        }
+    }
+    if let Some(i) = (0..filters.len()).find(|i| !used.contains(i)) {
+        bail!(
+            "unused `shared_memory` selector `{}`: no interface or function of this world matches \
+             (functions directly inside of a world are not supported)",
+            filters[i]
+        );
+    }
+    if state.funcs.is_empty() {
+        return Ok(None);
+    }
+
+    // The changed interfaces refer to the exchange, so it has to be imported before them. This
+    // applies to all worlds, not just the current one, to keep `resolve` valid.
+    let key = WorldKey::Interface(exchange);
+    for (_, world) in resolve.worlds.iter_mut() {
+        let affected = (world.imports.values().chain(world.exports.values()))
+            .any(|item| matches!(item, WorldItem::Interface { id, .. } if changed.contains(id)));
+        if affected {
+            let item = world.imports.shift_remove(&key);
+            let item = item.unwrap_or_else(|| WorldItem::Interface {
+                id: exchange,
+                stability: Default::default(),
+                external_id: None,
+                docs: Default::default(),
+                span: Default::default(),
+            });
+            world.imports.shift_insert(0, key.clone(), item);
+        }
+    }
+    Ok(Some(state))
+}
+
+/// The equivalent of `use test:shm/exchange.{name}`
+fn import_type(
+    resolve: &mut Resolve,
+    interface: InterfaceId,
+    name: &str,
+    original: TypeId,
+) -> Result<TypeId> {
+    if let Some(id) = resolve.interfaces[interface].types.get(name) {
+        if dealias(resolve, *id) != original {
+            bail!("the interface already defines a different type named `{name}`");
+        }
+        return Ok(*id);
+    }
+    let id = resolve.types.alloc(TypeDef {
+        name: Some(name.to_string()),
+        owner: TypeOwner::Interface(interface),
+        ..anonymous(TypeDefKind::Type(Type::Id(original)))
+    });
+    let types = &mut resolve.interfaces[interface].types;
+    types.insert(name.to_string(), id);
+    Ok(id)
+}
+
+fn anonymous(kind: TypeDefKind) -> TypeDef {
+    TypeDef {
+        name: None,
+        kind,
+        owner: TypeOwner::None,
+        docs: Default::default(),
+        stability: Default::default(),
+        span: Default::default(),
+        external_id: None,
+    }
+}
+
+fn rewrite(
+    resolve: &mut Resolve,
+    interface: InterfaceId,
+    name: &str,
+    typed: &TypedFunction,
+    borrow: Type,
+    returned: Option<TypeId>,
+) {
+    let func = &mut resolve.interfaces[interface].functions[name];
+    for (param, ty) in func.params.iter_mut().zip(&typed.params) {
+        if ty.is_some() {
+            param.ty = borrow;
+        }
+    }
+    if let Some(returned) = returned {
+        let mut name = "result-buffer".to_string();
+        while func.params.iter().any(|p| p.name == name) {
+            name.push_str("-out");
+        }
+        func.params.push(Param {
+            name,
+            ty: borrow,
+            span: Default::default(),
+        });
+        func.result = Some(Type::Id(returned));
+    }
+}
+
+/// Does lowering this type need dynamic memory in the receiver?
+fn needs_memory(resolve: &Resolve, ty: &Type) -> bool {
+    let id = match ty {
+        Type::String => return true,
+        Type::Id(id) => *id,
+        _ => return false,
+    };
+    let any = |ty: &Option<Type>| ty.as_ref().is_some_and(|ty| needs_memory(resolve, ty));
+    match &resolve.types[id].kind {
+        TypeDefKind::List(_) | TypeDefKind::Map(..) => true,
+        TypeDefKind::Type(ty) | TypeDefKind::Option(ty) | TypeDefKind::FixedLengthList(ty, _) => {
+            needs_memory(resolve, ty)
+        }
+        TypeDefKind::Future(ty) | TypeDefKind::Stream(ty) => any(ty),
+        TypeDefKind::Result(r) => any(&r.ok) || any(&r.err),
+        TypeDefKind::Record(r) => r.fields.iter().any(|f| needs_memory(resolve, &f.ty)),
+        TypeDefKind::Tuple(t) => t.types.iter().any(|ty| needs_memory(resolve, ty)),
+        TypeDefKind::Variant(v) => v.cases.iter().any(|c| any(&c.ty)),
+        TypeDefKind::Resource
+        | TypeDefKind::Handle(_)
+        | TypeDefKind::Flags(_)
+        | TypeDefKind::Enum(_)
+        | TypeDefKind::Unknown => false,
+    }
+}
+
+/// Is there a flat representation of this type?
+fn check_supported(resolve: &Resolve, ty: &Type) -> Result<()> {
+    let id = match ty {
+        Type::ErrorContext => {
+            bail!("`error-context` is a handle, which only one component can use")
+        }
+        Type::Id(id) => *id,
+        _ => return Ok(()),
+    };
+    match &resolve.types[id].kind {
+        TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => {
+            check_supported(resolve, ty)
+        }
+        TypeDefKind::Result(r) => [&r.ok, &r.err]
+            .into_iter()
+            .flatten()
+            .try_for_each(|ty| check_supported(resolve, ty)),
+        TypeDefKind::Record(r) => {
+            if r.fields.len() > 32 {
+                bail!("records with more than 32 fields are not implemented");
+            }
+            r.fields.iter().try_for_each(|f| {
+                check_supported(resolve, &f.ty)
+                    .map_err(|e| e.context(format!("field `{}`", f.name)))
+            })
+        }
+        // The index of a handle is only valid in the table of one component. The host would have
+        // to know the type of the contents to transfer it.
+        kind @ (TypeDefKind::Handle(_) | TypeDefKind::Future(_) | TypeDefKind::Stream(_)) => bail!(
+            "`{}` inside of shared memory: handles can't be transferred without the host",
+            kind.as_str()
+        ),
+        kind => bail!(
+            "`{}` has no flat representation (not implemented)",
+            kind.as_str()
+        ),
+    }
+}
+
+fn collect_records(resolve: &Resolve, ty: &Type, records: &mut IndexSet<TypeId>) {
+    let Type::Id(id) = ty else { return };
+    match &resolve.types[*id].kind {
+        TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => {
+            collect_records(resolve, ty, records)
+        }
+        TypeDefKind::Result(r) => [&r.ok, &r.err]
+            .into_iter()
+            .flatten()
+            .for_each(|ty| collect_records(resolve, ty, records)),
+        TypeDefKind::Record(r) => {
+            if !records.contains(id) {
+                for field in r.fields.iter() {
+                    collect_records(resolve, &field.ty, records);
+                }
+                records.insert(*id);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl SharedMemory {
+    /// `None` if there is nothing to pass in shared memory
+    fn typed_function(&self, func: &Function) -> Result<Option<TypedFunction>> {
+        let to_block = |ty: &Type| -> Result<Option<Type>> {
+            if !needs_memory(&self.resolve, ty) {
+                return Ok(None);
+            }
+            check_supported(&self.resolve, ty)?;
+            Ok(Some(*ty))
+        };
+        let mut params = Vec::new();
+        for param in func.params.iter() {
+            let ty = to_block(&param.ty)
+                .map_err(|e| e.context(format!("parameter `{}`", param.name)))?;
+            params.push(ty);
+        }
+        let result = match &func.result {
+            Some(ty) => to_block(ty).map_err(|e| e.context("result"))?,
+            None => None,
+        };
+        if result.is_none() && params.iter().all(|p| p.is_none()) {
+            return Ok(None);
+        }
+        match func.kind {
+            FunctionKind::Freestanding
+            | FunctionKind::AsyncFreestanding
+            | FunctionKind::Method(_)
+            | FunctionKind::AsyncMethod(_)
+            | FunctionKind::Static(_)
+            | FunctionKind::AsyncStatic(_) => {}
+            _ => bail!("constructors, getters and setters are not implemented"),
+        }
+        Ok(Some(TypedFunction { params, result }))
+    }
+
+    /// The original types of a function whose signature got changed
+    pub fn function(
+        &self,
+        resolve: &Resolve,
+        interface: Option<&WorldKey>,
+        func: &Function,
+    ) -> Option<&TypedFunction> {
+        let interface = resolve.name_world_key(interface?);
+        self.funcs.get(&(interface, func.name.clone()))
+    }
+
+    /// All types which are the contents of a whole block, without duplicates
+    pub fn block_types(&self) -> IndexSet<Type> {
+        let mut funcs: Vec<_> = self.funcs.iter().collect();
+        // independent of the order inside of the map
+        funcs.sort_by_key(|(key, _)| *key);
+        (funcs.iter())
+            .flat_map(|(_, f)| f.params.iter().chain([&f.result]).flatten().copied())
+            .collect()
+    }
+
+    /// Unique name of the interface or world defining a type, in snake case
+    pub fn record_module(&self, id: TypeId) -> String {
+        let name = match self.resolve.types[id].owner {
+            TypeOwner::Interface(id) => {
+                let interface = &self.resolve.interfaces[id];
+                match self.resolve.id_of(id) {
+                    Some(name) => name,
+                    // inline interfaces of a world
+                    None => interface.name.clone().unwrap_or_else(|| {
+                        let key = self.resolve.worlds.iter().find_map(|(_, w)| {
+                            let mut items = w.imports.iter().chain(w.exports.iter());
+                            items.find_map(|(key, item)| match (key, item) {
+                                (WorldKey::Name(n), WorldItem::Interface { id: i, .. })
+                                    if *i == id =>
+                                {
+                                    Some(n.clone())
+                                }
+                                _ => None,
+                            })
+                        });
+                        key.expect("interface is part of a world")
+                    }),
+                }
+            }
+            TypeOwner::World(id) => self.resolve.worlds[id].name.clone(),
+            TypeOwner::None => unreachable!("records have an owner"),
+        };
+        // the separators `:/@.` become underscores as well
+        name.to_snake_case()
+    }
+
+    /// Size and alignment inside of a block, as for the canonical ABI with 32 bit pointers
+    pub fn size_align(&self, ty: &Type) -> (u32, u32) {
+        let id = match ty {
+            Type::Bool | Type::U8 | Type::S8 => return (1, 1),
+            Type::U16 | Type::S16 => return (2, 2),
+            Type::U32 | Type::S32 | Type::F32 | Type::Char => return (4, 4),
+            Type::U64 | Type::S64 | Type::F64 => return (8, 8),
+            Type::String => return (8, 4),
+            Type::ErrorContext => unreachable!("rejected by check_supported"),
+            Type::Id(id) => *id,
+        };
+        // a discriminant followed by one of the payloads
+        let variant = |payloads: &[Option<Type>]| {
+            let (size, align) = (payloads.iter().flatten().map(|ty| self.size_align(ty)))
+                .fold((0, 1), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+            ((align + size).next_multiple_of(align), align)
+        };
+        match &self.resolve.types[id].kind {
+            TypeDefKind::Type(ty) => self.size_align(ty),
+            TypeDefKind::List(_) => (8, 4),
+            TypeDefKind::Option(ty) => variant(&[Some(*ty)]),
+            TypeDefKind::Result(r) => variant(&[r.ok, r.err]),
+            TypeDefKind::Record(r) => {
+                let (size, align) = r.fields.iter().fold((0u32, 1), |(pos, max), field| {
+                    let (size, align) = self.size_align(&field.ty);
+                    (pos.next_multiple_of(align) + size, max.max(align))
+                });
+                (size.next_multiple_of(align), align)
+            }
+            _ => unreachable!("rejected by check_supported"),
+        }
+    }
+
+    /// Is every bit pattern a valid value? Then there is nothing to check before reading it.
+    pub fn always_valid(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Bool | Type::Char | Type::String | Type::ErrorContext => false,
+            Type::Id(id) => match &self.resolve.types[*id].kind {
+                TypeDefKind::Type(ty) => self.always_valid(ty),
+                TypeDefKind::Record(r) => r.fields.iter().all(|f| self.always_valid(&f.ty)),
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+}

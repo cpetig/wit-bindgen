@@ -2,6 +2,9 @@
 #ifndef WIT_BINDGEN_WIT_H_DEFINED
 #define WIT_BINDGEN_WIT_H_DEFINED
 
+#ifdef __wasm_libcall_thread_context__
+#include <wasi/libc.h>
+#endif
 #include <expected> // needs to precede optional
 #include <assert.h>
 #include <map>
@@ -481,12 +484,9 @@ __attribute__((__import_module__("[export]$root"), __import_name__("[task-cancel
 extern "C" void wit_async_task_cancel();
 
 #ifdef __wasm_libcall_thread_context__
-inline void *&wit_async_tls_slot() {
-  static _Thread_local void *slot = nullptr;
-  return slot;
-}
-inline void *wit_async_context_get() { return wit_async_tls_slot(); }
-inline void wit_async_context_set(void *val) { wit_async_tls_slot() = val; }
+// context slot 0 is the stack pointer, and all tasks share the thread local variables
+inline void *wit_async_context_get() { return __wasilibc_task_context_get(); }
+inline void wit_async_context_set(void *val) { __wasilibc_task_context_set(val); }
 #else
 __attribute__((__import_module__("$root"), __import_name__("[context-get-0]")))
 extern "C" void *wit_async_context_get_0();

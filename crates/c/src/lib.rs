@@ -1191,16 +1191,21 @@ void {snake}_backpressure_dec(void) {{
     __backpressure_dec();
 }}
 
+#ifdef __wasm_libcall_thread_context__
+// slot 0 is the stack pointer, wasi-libc keeps this value for each task
+#include <wasi/libc.h>
+#define __context_get_0 __wasilibc_task_context_get
+#define __context_set_0 __wasilibc_task_context_set
+#else
 __attribute__((__import_module__("$root"), __import_name__("[context-get-0]")))
 extern void* __context_get_0(void);
+__attribute__((__import_module__("$root"), __import_name__("[context-set-0]")))
+extern void __context_set_0(void*);
+#endif
 
 void* {snake}_context_get_0(void) {{
     return __context_get_0();
 }}
-
-__attribute__((__import_module__("$root"), __import_name__("[context-set-0]")))
-extern void __context_set_0(void*);
-
 
 void {snake}_context_set_0(void *value) {{
     __context_set_0(value);

@@ -133,6 +133,26 @@ impl Cpp {
                     "template <class T> using {name} = wit::shm::{name}<T, SharedMemoryTypes>;"
                 );
             }
+            if state.has_streams() && !self.opts.std_future_api() {
+                self.dependencies.needs_wit = true;
+                self.dependencies.needs_optional = true;
+                self.h_src.src.push_str(
+                    "/// A stream of blocks, perhaps shared with other subscribers of the same data
+                    template <class T> struct Stream : wit::StreamReader<exchange::MemoryBlock> {
+                    using Reader = wit::StreamReader<exchange::MemoryBlock>;
+                    Stream(Reader &&reader) : Reader(std::move(reader)) {}
+                    /// Wait for the next element, its contents are checked by `Read`. There is no value after
+                    /// the end. The publisher can't reuse the memory before the block is destroyed.
+                    wit::Task<std::optional<Block<T>>> Next() {
+                    auto block = co_await this->next();
+                    if (!block.has_value())
+                    co_return std::nullopt;
+                    co_return Block<T>(std::move(*block));
+                    }
+                    };
+                    ",
+                );
+            }
         }
         for id in state.named.iter() {
             self.flat_named(&state, *id);
@@ -378,7 +398,10 @@ impl CppInterfaceGenerator<'_> {
                 Some(format!("const {} &", self.shared_memory_type("Block", ty)))
             }
             Some(Some(ty)) => Some(self.shared_memory_type("Input", ty)),
-            Some(None) => None,
+            Some(None) => {
+                let ty = typed.stream_params[index]?;
+                self.shared_memory_stream(&ty)
+            }
             None if import => {
                 let exchange = self.r#gen.exchange_namespace(self.resolve);
                 Some(format!("{exchange}::Buffer &"))
@@ -387,12 +410,22 @@ impl CppInterfaceGenerator<'_> {
         }
     }
 
+    /// `None`: a stream of blocks without a type, as there is no coroutine to wait for the next one
+    fn shared_memory_stream(&mut self, element: &Type) -> Option<String> {
+        self.r#gen.dependencies.needs_wit_shm = true;
+        (!self.r#gen.opts.std_future_api()).then(|| self.shared_memory_type("Stream", element))
+    }
+
     pub(crate) fn shared_memory_result(
         &mut self,
         func: &Function,
         variant: AbiVariant,
     ) -> Option<String> {
-        let ty = self.typed_function(func)?.result?;
+        let typed = self.typed_function(func)?;
+        if let Some(ty) = &typed.stream_result {
+            return self.shared_memory_stream(ty);
+        }
+        let ty = typed.result?;
         let name = if is_import(variant) { "Block" } else { "Reply" };
         self.r#gen.dependencies.needs_expected = true;
         let ty = self.shared_memory_type(name, &ty);

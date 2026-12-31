@@ -185,14 +185,19 @@ fn temp_dir(name: &str) -> PathBuf {
 /// Is the generated code free of warnings?
 #[test]
 fn compile_for_wasm() {
+    compile_wit_for_wasm(WIT, "");
+    compile_wit_for_wasm(STREAMS, "_streams");
+}
+
+fn compile_wit_for_wasm(wit: &str, suffix: &str) {
     let Some(sdk) = std::env::var_os("WASI_SDK_PATH").map(PathBuf::from) else {
         eprintln!("skipped: WASI_SDK_PATH isn't set");
         return;
     };
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let warnings = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"];
-    let dir = temp_dir("shared_memory_wasm_cpp");
-    write(&generate(cpp("all"), SHM, WIT).unwrap(), &dir);
+    let dir = temp_dir(&format!("shared_memory_wasm_cpp{suffix}"));
+    write(&generate(cpp("all"), SHM, wit).unwrap(), &dir);
     run(Command::new(sdk.join("bin/wasm32-wasip2-clang++"))
         .args(["-std=c++20", "-fno-exceptions", "-c"])
         .args(warnings)
@@ -208,8 +213,8 @@ fn compile_for_wasm() {
         ..default.clone()
     };
     for (name, opts) in [("c", default), ("c_unflattened", unflattened)] {
-        let dir = temp_dir(&format!("shared_memory_wasm_{name}"));
-        write(&generate(opts.build(), SHM, WIT).unwrap(), &dir);
+        let dir = temp_dir(&format!("shared_memory_wasm_{name}{suffix}"));
+        write(&generate(opts.build(), SHM, wit).unwrap(), &dir);
         run(Command::new(sdk.join("bin/wasm32-wasip2-clang"))
             .args(["-Wc++-compat", "-c"])
             .args(warnings)
@@ -229,6 +234,11 @@ fn compile_for_wasm() {
 /// are tested by the `typed` example of <https://github.com/cpetig/wasm-shm-test>.
 #[test]
 fn compile_symmetric() {
+    compile_wit_symmetric(WIT, "");
+    compile_wit_symmetric(STREAMS, "_streams");
+}
+
+fn compile_wit_symmetric(wit: &str, suffix: &str) {
     if Command::new("clang++").arg("--version").output().is_err() {
         eprintln!("skipped: there is no clang++");
         return;
@@ -247,12 +257,19 @@ fn compile_symmetric() {
         ("task", wit_bindgen_cpp::AsyncApi::default()),
         ("future", wit_bindgen_cpp::AsyncApi::Future),
     ] {
+        // `StreamProperties` gets defined twice if a stream is both imported and exported,
+        // independent of shared memory
+        let import = wit.replace("export i;", "");
+        let wit = match name {
+            "future" if !suffix.is_empty() => import.as_str(),
+            _ => wit,
+        };
         let mut opts = wit_bindgen_cpp::Opts::default();
         opts.shared_memory = vec!["all".to_string()];
         opts.symmetric = true;
         opts.async_api = async_api;
-        let dir = temp_dir(&format!("shared_memory_symmetric_{name}"));
-        write(&generate(opts.build(None), SHM, WIT).unwrap(), &dir);
+        let dir = temp_dir(&format!("shared_memory_symmetric_{name}{suffix}"));
+        write(&generate(opts.build(None), SHM, wit).unwrap(), &dir);
         run(Command::new("clang++")
             .arg("-std=c++20")
             .args(flags)
@@ -268,8 +285,8 @@ fn compile_symmetric() {
         symmetric: true,
         ..c_opts("all")
     };
-    let dir = temp_dir("shared_memory_symmetric_c");
-    write(&generate(opts.build(), SHM, WIT).unwrap(), &dir);
+    let dir = temp_dir(&format!("shared_memory_symmetric_c{suffix}"));
+    write(&generate(opts.build(), SHM, wit).unwrap(), &dir);
     run(Command::new("clang")
         .args(flags)
         .arg("-I")
@@ -328,4 +345,30 @@ fn damaged_blocks() {
         .arg("-o")
         .arg(dir.join("fuzz")));
     run(&mut Command::new(dir.join("fuzz")));
+}
+
+const STREAMS: &str = "package a:b@1.0.0;
+    interface i { f: func(s: stream<string>) -> stream<list<u8>>; }
+    world w { import i; export i; }";
+
+#[test]
+fn streams() {
+    let src = header(&generate(cpp("all"), SHM, STREAMS).unwrap(), "w_cpp.h");
+    // the same for import and export
+    let expected = "::test::shm::exchange::Stream<wit::flat::List<uint8_t>> \
+                    F(::test::shm::exchange::Stream<wit::flat::String> s);";
+    assert_eq!(src.matches(expected).count(), 2, "{src}");
+    let src = header(
+        &generate(c_opts("all").build(), SHM, STREAMS).unwrap(),
+        "w.h",
+    );
+    assert_contains(
+        &src,
+        &[
+            "// Each element of `s` is a block containing a `w_flat_string_t` \
+             // Each element of the stream is a block containing a `w_flat_list_u8_t` \
+             extern a_b_i_stream_own_memory_block_t a_b_i_f(a_b_i_stream_own_memory_block_t s);",
+            "w_flat_string_block_t w_flat_string_from_memory_block(",
+        ],
+    );
 }

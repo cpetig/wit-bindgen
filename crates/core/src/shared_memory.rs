@@ -13,6 +13,15 @@
 //!     result-buffer: borrow<memory-block>) -> returned;
 //! ```
 //!
+//! A parameter or result of type `stream<T>`, with a `T` containing a `list` or `string`, becomes a
+//! `stream<memory-block>`. Each element is a block of its own, so several subscribers can share it:
+//!
+//! ```wit
+//! subscribe: func() -> stream<list<reading>>;
+//! // becomes
+//! subscribe: func() -> stream<memory-block>;
+//! ```
+//!
 //! The generators for Rust, C and C++ print types and functions on top of the changed
 //! signatures, see the module of the same name in each of them.
 //!
@@ -44,9 +53,20 @@ pub struct TypedFunction {
     /// `Some` for each parameter passed in a memory block (without the result buffer)
     pub params: Vec<Option<Type>>,
     pub result: Option<Type>,
+    /// `Some(T)` for each parameter which is a `stream<T>` of memory blocks
+    pub stream_params: Vec<Option<Type>>,
+    /// The result is a stream of memory blocks, each containing this type
+    pub stream_result: Option<Type>,
 }
 
 impl TypedFunction {
+    /// All types which are the contents of a whole block
+    fn contents(&self) -> impl Iterator<Item = &Type> {
+        (self.params.iter().chain([&self.result]))
+            .chain(self.stream_params.iter().chain([&self.stream_result]))
+            .flatten()
+    }
+
     /// Is this parameter of the changed signature the buffer for the result?
     pub fn is_result_buffer(&self, param: usize) -> bool {
         self.result.is_some() && param == self.params.len()
@@ -123,8 +143,8 @@ pub fn apply(
     let mut changed = HashSet::new();
     for (key, id) in items {
         let interface = resolve.name_world_key(&key);
-        // one type for the whole interface
-        let mut borrow = None;
+        // one type of each kind for the whole interface
+        let mut handles = None;
         let names: Vec<String> = resolve.interfaces[id].functions.keys().cloned().collect();
         for name in names {
             if !selects(&interface, &name) {
@@ -135,22 +155,26 @@ pub fn apply(
                 .typed_function(func)
                 .map_err(|e| e.context(format!("`{interface}#{name}` can't use shared memory")))?;
             let Some(typed) = typed else { continue };
-            for ty in typed.params.iter().chain([&typed.result]).flatten() {
+            for ty in typed.contents() {
                 collect_named(&state.resolve, ty, &mut state.named);
             }
-            let borrow = match borrow {
-                Some(borrow) => borrow,
+            let handles = match handles {
+                Some(handles) => handles,
                 None => {
                     let block = import_type(resolve, id, BLOCK, block)?;
-                    let handle = anonymous(TypeDefKind::Handle(Handle::Borrow(block)));
-                    *borrow.insert(Type::Id(resolve.types.alloc(handle)))
+                    let mut alloc = |kind| Type::Id(resolve.types.alloc(anonymous(kind)));
+                    let own = alloc(TypeDefKind::Handle(Handle::Own(block)));
+                    *handles.insert(Handles {
+                        borrow: alloc(TypeDefKind::Handle(Handle::Borrow(block))),
+                        stream: alloc(TypeDefKind::Stream(Some(own))),
+                    })
                 }
             };
             let returned = match typed.result {
                 Some(_) => Some(import_type(resolve, id, RETURNED, returned)?),
                 None => None,
             };
-            rewrite(resolve, id, &name, &typed, borrow, returned);
+            rewrite(resolve, id, &name, &typed, handles, returned);
             changed.insert(id);
             state.funcs.insert((interface.clone(), name), typed);
         }
@@ -222,19 +246,36 @@ fn anonymous(kind: TypeDefKind) -> TypeDef {
     }
 }
 
+/// Types which replace the original ones
+#[derive(Clone, Copy)]
+struct Handles {
+    /// `borrow<memory-block>`
+    borrow: Type,
+    /// `stream<memory-block>`
+    stream: Type,
+}
+
 fn rewrite(
     resolve: &mut Resolve,
     interface: InterfaceId,
     name: &str,
     typed: &TypedFunction,
-    borrow: Type,
+    handles: Handles,
     returned: Option<TypeId>,
 ) {
     let func = &mut resolve.interfaces[interface].functions[name];
     for (param, ty) in func.params.iter_mut().zip(&typed.params) {
         if ty.is_some() {
-            param.ty = borrow;
+            param.ty = handles.borrow;
         }
+    }
+    for (param, ty) in func.params.iter_mut().zip(&typed.stream_params) {
+        if ty.is_some() {
+            param.ty = handles.stream;
+        }
+    }
+    if typed.stream_result.is_some() {
+        func.result = Some(handles.stream);
     }
     if let Some(returned) = returned {
         let mut name = "result-buffer".to_string();
@@ -243,7 +284,7 @@ fn rewrite(
         }
         func.params.push(Param {
             name,
-            ty: borrow,
+            ty: handles.borrow,
             span: Default::default(),
         });
         func.result = Some(Type::Id(returned));
@@ -371,24 +412,36 @@ fn collect_named(resolve: &Resolve, ty: &Type, named: &mut IndexSet<TypeId>) {
 impl SharedMemory {
     /// `None` if there is nothing to pass in shared memory
     fn typed_function(&self, func: &Function) -> Result<Option<TypedFunction>> {
-        let to_block = |ty: &Type| -> Result<Option<Type>> {
+        // the contents of a block, and the contents of the blocks of a stream
+        let to_block = |ty: &Type| -> Result<(Option<Type>, Option<Type>)> {
             if !needs_memory(&self.resolve, ty) {
-                return Ok(None);
+                return Ok((None, None));
+            }
+            if let Some(element) = self.stream_element(ty) {
+                check_supported(&self.resolve, &element).map_err(|e| e.context("stream"))?;
+                return Ok((None, Some(element)));
             }
             check_supported(&self.resolve, ty)?;
-            Ok(Some(*ty))
+            Ok((Some(*ty), None))
         };
-        let mut params = Vec::new();
+        let (mut params, mut stream_params) = (Vec::new(), Vec::new());
         for param in func.params.iter() {
-            let ty = to_block(&param.ty)
+            let (block, stream) = to_block(&param.ty)
                 .map_err(|e| e.context(format!("parameter `{}`", param.name)))?;
-            params.push(ty);
+            params.push(block);
+            stream_params.push(stream);
         }
-        let result = match &func.result {
+        let (result, stream_result) = match &func.result {
             Some(ty) => to_block(ty).map_err(|e| e.context("result"))?,
-            None => None,
+            None => (None, None),
         };
-        if result.is_none() && params.iter().all(|p| p.is_none()) {
+        let typed = TypedFunction {
+            params,
+            result,
+            stream_params,
+            stream_result,
+        };
+        if typed.contents().next().is_none() {
             return Ok(None);
         }
         match func.kind {
@@ -400,7 +453,15 @@ impl SharedMemory {
             | FunctionKind::AsyncStatic(_) => {}
             _ => bail!("constructors, getters and setters are not implemented"),
         }
-        Ok(Some(TypedFunction { params, result }))
+        Ok(Some(typed))
+    }
+
+    fn stream_element(&self, ty: &Type) -> Option<Type> {
+        let Type::Id(id) = ty else { return None };
+        match &self.resolve.types[dealias(&self.resolve, *id)].kind {
+            TypeDefKind::Stream(element) => *element,
+            _ => None,
+        }
     }
 
     /// The original types of a function whose signature got changed
@@ -420,8 +481,18 @@ impl SharedMemory {
         // independent of the order inside of the map
         funcs.sort_by_key(|(key, _)| *key);
         (funcs.iter())
-            .flat_map(|(_, f)| f.params.iter().chain([&f.result]).flatten().copied())
+            .flat_map(|(_, f)| f.contents().copied())
             .collect()
+    }
+
+    /// Is there a stream of memory blocks?
+    pub fn has_streams(&self) -> bool {
+        (self.funcs.values()).any(|f| {
+            f.stream_params
+                .iter()
+                .chain([&f.stream_result])
+                .any(|s| s.is_some())
+        })
     }
 
     /// Unique name of the interface or world defining a type, in snake case

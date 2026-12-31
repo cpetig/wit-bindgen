@@ -90,6 +90,27 @@ fn all_kinds_of_types() {
 }
 
 #[test]
+fn streams() {
+    let src = function("func(s: stream<string>, n: stream<u8>) -> stream<list<u8>>").unwrap();
+    let src = src.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in [
+        "pub fn f( s: wasm_shm::Stream<wasm_shm::flat::String<u32>>, \
+         n: wit_bindgen::rt::async_support::StreamReader<u8>, ) \
+         -> wasm_shm::Stream<wasm_shm::flat::Vec<u8, u32>>",
+        "fn f( s: wasm_shm::Stream<wasm_shm::flat::String<u32>>, \
+         n: wit_bindgen::rt::async_support::StreamReader<u8>, ) \
+         -> wasm_shm::Stream<wasm_shm::flat::Vec<u8, u32>>;",
+    ] {
+        assert!(src.contains(expected), "`{expected}` not found in {src}");
+    }
+    let src = generate(
+        "interface i { type t = stream<string>; f: func() -> t; } world w { export i; }",
+        "all",
+    );
+    assert!(src.unwrap().contains("wasm_shm::Stream<"));
+}
+
+#[test]
 fn functions_without_lists_are_unchanged() {
     let src = function("func(n: u32, r: borrow<r>) -> option<u32>").unwrap();
     assert!(!src.contains("wasm_shm"), "{src}");
@@ -125,7 +146,11 @@ fn unsupported() {
     for (signature, expected) in [
         ("func(l: list<own<r>>)", "`own` inside of shared memory"),
         (
-            "func() -> stream<string>",
+            "func() -> stream<stream<string>>",
+            "`stream` inside of shared memory",
+        ),
+        (
+            "func() -> option<stream<string>>",
             "`stream` inside of shared memory",
         ),
         (

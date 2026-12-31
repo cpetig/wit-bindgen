@@ -514,6 +514,12 @@ impl<'a> InterfaceGenerator<'a> {
                     args.push(format!("{ident}.as_memory_block()"));
                 }
                 Some(None) => {
+                    if let Some(ty) = &typed.stream_params[i] {
+                        let ty = self.flat_type(ty);
+                        uwrite!(self.src, "{ident}: {shm}::Stream<{ty}>,");
+                        args.push(format!("{ident}.into_inner()"));
+                        continue;
+                    }
                     let ty = self.capture(|me| me.print_param_type(&param.ty, sig.async_));
                     uwrite!(self.src, "{ident}: {ty},");
                     args.push(ident);
@@ -533,6 +539,14 @@ impl<'a> InterfaceGenerator<'a> {
             _ => "",
         };
         let call = format!("{path}{wire}({}){await_}", args.join(", "));
+        if let Some(ty) = &typed.stream_result {
+            let ty = self.flat_type(ty);
+            uwriteln!(
+                self.src,
+                "{shm}::Stream<{ty}> {{ {shm}::Stream::new({call}) }}"
+            );
+            return;
+        }
         match &typed.result {
             Some(ty) => {
                 let ty = self.flat_type(ty);
@@ -573,7 +587,10 @@ impl<'a> InterfaceGenerator<'a> {
             let ident = to_rust_ident(&param.name);
             let ty = match typed.params.get(i) {
                 Some(Some(ty)) => format!("{shm}::Input<'_, {}>", self.flat_type(ty)),
-                Some(None) => self.capture(|me| me.print_param_type(&param.ty, true)),
+                Some(None) => match &typed.stream_params[i] {
+                    Some(ty) => format!("{shm}::Stream<{}>", self.flat_type(ty)),
+                    None => self.capture(|me| me.print_param_type(&param.ty, true)),
+                },
                 None => {
                     let ty = self.flat_type(typed.result.as_ref().unwrap());
                     format!("{shm}::Output<'_, {ty}>")
@@ -582,6 +599,11 @@ impl<'a> InterfaceGenerator<'a> {
             uwrite!(self.src, "{ident}: {ty},");
         }
         self.src.push_str(") -> ");
+        if let Some(ty) = &typed.stream_result {
+            let ty = self.flat_type(ty);
+            uwrite!(self.src, "{shm}::Stream<{ty}>");
+            return;
+        }
         match &typed.result {
             Some(ty) => {
                 let ty = self.flat_type(ty);
@@ -625,6 +647,9 @@ impl<'a> InterfaceGenerator<'a> {
             uwrite!(self.src, "{ident}: {ty},");
             match typed.params.get(i) {
                 Some(Some(_)) => args.push(format!("{shm}::Input::new({ident})")),
+                Some(None) if typed.stream_params[i].is_some() => {
+                    args.push(format!("{shm}::Stream::new({ident})"))
+                }
                 Some(None) => args.push(ident),
                 None => args.push(format!("{shm}::Output::new({ident})")),
             }
@@ -636,7 +661,9 @@ impl<'a> InterfaceGenerator<'a> {
             to_rust_ident(func.item_name()),
             args.join(", ")
         );
-        if typed.result.is_some() {
+        if typed.stream_result.is_some() {
+            uwriteln!(self.src, "{{ {call}.into_inner() }}");
+        } else if typed.result.is_some() {
             // errors of the interface are part of the result, so this is a bug (or a lack of
             // resources) as in the copying case
             uwriteln!(

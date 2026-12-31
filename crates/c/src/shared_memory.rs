@@ -348,6 +348,11 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
                 "return ($T_borrow_t) { block.__handle };",
             ),
             (
+                "// An element of a stream, the contents are checked by `$T_read`\n",
+                "$T_block_t $T_from_memory_block($x_own_memory_block_t block)",
+                "return ($T_block_t) { block.__handle };",
+            ),
+            (
                 "// Attach (or copy) the contents and check them, end the access with `$w_shm_close`.
 // There is nothing to close after an error.\n",
                 "$w_shm_status_t $T_read($T_borrow_t block, $w_shm_reader_t *reader, const $T_t **value)",
@@ -648,18 +653,35 @@ impl InterfaceGenerator<'_> {
 
     /// The type of the result isn't part of the signature
     pub(crate) fn shared_memory_docs(&mut self, func: &Function) {
-        let Some(TypedFunction {
-            result: Some(ty), ..
-        }) = self.typed_function(func)
-        else {
+        let Some(typed) = self.typed_function(func) else {
             return;
         };
         let state = self.r#gen.shared_memory.as_ref().unwrap();
-        let ty = c_type(state, &self.r#gen.world.to_snake_case(), &ty);
-        uwriteln!(
-            self.src.h_fns,
-            "// The result is a block containing a `{ty}`"
-        );
+        let world = self.r#gen.world.to_snake_case();
+        if let Some(ty) = &typed.result {
+            let ty = c_type(state, &world, ty);
+            uwriteln!(
+                self.src.h_fns,
+                "// The result is a block containing a `{ty}`"
+            );
+        }
+        for (param, ty) in func.params.iter().zip(&typed.stream_params) {
+            if let Some(ty) = ty {
+                let ty = c_type(state, &world, ty);
+                let name = to_c_ident(&param.name);
+                uwriteln!(
+                    self.src.h_fns,
+                    "// Each element of `{name}` is a block containing a `{ty}`"
+                );
+            }
+        }
+        if let Some(ty) = &typed.stream_result {
+            let ty = c_type(state, &world, ty);
+            uwriteln!(
+                self.src.h_fns,
+                "// Each element of the stream is a block containing a `{ty}`"
+            );
+        }
     }
 }
 

@@ -115,15 +115,104 @@ typedef struct {prefix}_t {{
                         let _ = writeln!(self.header, "  {c_type} {field};");
                     }
                     let _ = writeln!(self.header, "}} {prefix}_t;");
-                    let checks: Vec<String> = (record.fields.iter())
-                        .filter(|f| !state.always_valid(&f.ty))
-                        .map(|f| self.check_field(&prefix, &to_c_ident(&f.name), &f.ty))
+                    let fields: Vec<_> = (record.fields.iter())
+                        .map(|f| (to_c_ident(&f.name), f.ty))
                         .collect();
-                    self.define_check(ty, &prefix, &checks.join(" &&\n    "));
+                    self.define_check_fields(ty, &prefix, &fields);
+                }
+            }
+            TypeDefKind::Tuple(tuple) => {
+                tuple.types.iter().for_each(|ty| self.define(ty));
+                if self.defined.insert(prefix.clone()) {
+                    let fields: Vec<_> = (tuple.types.iter().enumerate())
+                        .map(|(i, ty)| (format!("f{i}"), *ty))
+                        .collect();
+                    let _ = writeln!(self.header, "\ntypedef struct {prefix}_t {{");
+                    for (field, ty) in fields.iter() {
+                        let _ = writeln!(self.header, "  {} {field};", self.c_type(ty));
+                    }
+                    let _ = writeln!(self.header, "}} {prefix}_t;");
+                    self.define_check_fields(ty, &prefix, &fields);
+                }
+            }
+            TypeDefKind::Variant(variant) => {
+                (variant.cases.iter().filter_map(|c| c.ty.as_ref())).for_each(|ty| self.define(ty));
+                if self.defined.insert(prefix.clone()) {
+                    self.define_variant(ty, *id, &prefix, variant);
+                }
+            }
+            TypeDefKind::Enum(e) => {
+                if self.defined.insert(prefix.clone()) {
+                    let raw = tag_type(state, *id);
+                    let _ = writeln!(self.header, "\ntypedef {raw} {prefix}_t;");
+                    let cases: Vec<_> = e.cases.iter().map(|c| c.name.as_str()).collect();
+                    self.define_cases(&prefix, &cases, |i| i.to_string());
+                    let condition = format!("*(const {raw} *) p < {}", cases.len());
+                    self.define_check(ty, &prefix, &condition);
+                }
+            }
+            TypeDefKind::Flags(f) => {
+                if self.defined.insert(prefix.clone()) {
+                    let raw = tag_type(state, *id);
+                    let _ = writeln!(self.header, "\ntypedef {raw} {prefix}_t;");
+                    let cases: Vec<_> = f.flags.iter().map(|c| c.name.as_str()).collect();
+                    self.define_cases(&prefix, &cases, |i| format!("(1u << {i})"));
+                    let all = (1u64 << cases.len()) - 1;
+                    let condition = format!("(*(const {raw} *) p & ~{all:#x}u) == 0");
+                    self.define_check(ty, &prefix, &condition);
                 }
             }
             _ => unreachable!("rejected by check_supported"),
         }
+    }
+
+    fn define_cases(&mut self, prefix: &str, names: &[&str], value: impl Fn(usize) -> String) {
+        let prefix = prefix.to_shouty_snake_case();
+        for (i, name) in names.iter().enumerate() {
+            let name = name.to_shouty_snake_case();
+            let _ = writeln!(self.header, "#define {prefix}_{name} {}", value(i));
+        }
+    }
+
+    fn define_variant(&mut self, ty: &Type, id: TypeId, prefix: &str, variant: &Variant) {
+        let raw = tag_type(self.state, id);
+        let _ = writeln!(self.header, "\ntypedef struct {prefix}_t {{\n  {raw} tag;");
+        if variant.cases.iter().any(|c| c.ty.is_some()) {
+            let _ = writeln!(self.header, "  union {{");
+            for case in variant.cases.iter() {
+                if let Some(ty) = &case.ty {
+                    let (c_type, name) = (self.c_type(ty), to_c_ident(&case.name));
+                    let _ = writeln!(self.header, "    {c_type} {name};");
+                }
+            }
+            let _ = writeln!(self.header, "  }} val;");
+        }
+        let _ = writeln!(self.header, "}} {prefix}_t;");
+        let names: Vec<_> = variant.cases.iter().map(|c| c.name.as_str()).collect();
+        self.define_cases(prefix, &names, |i| i.to_string());
+
+        let mut condition = String::new();
+        for (i, case) in variant.cases.iter().enumerate() {
+            let check = match &case.ty {
+                Some(ty) => {
+                    self.check_field(prefix, &format!("val.{}", to_c_ident(&case.name)), ty)
+                }
+                None => "true".to_string(),
+            };
+            if check != "true" {
+                let _ = write!(condition, "*(const {raw} *) p == {i} ? {check} :\n    ");
+            }
+        }
+        let _ = write!(condition, "*(const {raw} *) p < {}", names.len());
+        self.define_check(ty, prefix, &condition);
+    }
+
+    fn define_check_fields(&mut self, ty: &Type, prefix: &str, fields: &[(String, Type)]) {
+        let checks: Vec<String> = (fields.iter())
+            .filter(|(_, ty)| !self.state.always_valid(ty))
+            .map(|(name, ty)| self.check_field(prefix, name, ty))
+            .collect();
+        self.define_check(ty, prefix, &checks.join(" &&\n    "));
     }
 
     fn check_field(&self, prefix: &str, field: &str, ty: &Type) -> String {
@@ -235,6 +324,7 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
             return;
         }
         let check = self.check(ty);
+        let schema = self.state.schema(ty);
         let expand = |template: &str| {
             (self.names.expand(template))
                 .replace("$T", &prefix)
@@ -262,7 +352,7 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
 // There is nothing to close after an error.\n",
                 "$w_shm_status_t $T_read($T_borrow_t block, $w_shm_reader_t *reader, const $T_t **value)",
                 "const void *start;
-  $w_shm_status_t status = $w_shm_read(($x_borrow_memory_block_t) { block.__handle }, reader, &start, sizeof($T_t), _Alignof($T_t), $CHECK);
+  $w_shm_status_t status = $w_shm_read(($x_borrow_memory_block_t) { block.__handle }, reader, &start, sizeof($T_t), _Alignof($T_t), $CHECK, $T_schema, sizeof($T_schema));
   *value = (const $T_t *) start;
   return status;",
             ),
@@ -278,7 +368,7 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
                 "// The buffer can be used again once the block (and all of its clones) is dropped\n",
                 "$w_shm_status_t $T_publish($w_shm_writer_t *writer, $T_block_t *block)",
                 "$x_own_memory_block_t lease = { 0 };
-  $w_shm_status_t status = $w_shm_publish(writer, &lease);
+  $w_shm_status_t status = $w_shm_publish(writer, $T_schema, sizeof($T_schema), &lease);
   block->__handle = lease.__handle;
   return status;",
             ),
@@ -297,7 +387,7 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
 // returns false to give up. `ret` isn't changed after an error.\n",
                 "$w_shm_status_t $T_fill($x_borrow_memory_block_t buffer, bool (*fill)($w_shm_writer_t *writer, $T_t *value, void *context), void *context, $x_returned_t *ret)",
                 "$T_fill_context_t typed = { fill, context };
-  return $w_shm_reply(buffer, sizeof($T_t), _Alignof($T_t), $T_fill_typed, &typed, ret);",
+  return $w_shm_reply(buffer, sizeof($T_t), _Alignof($T_t), $T_schema, sizeof($T_schema), $T_fill_typed, &typed, ret);",
             ),
             (
                 "// Return an existing block as the result of an exported function\n",
@@ -342,6 +432,11 @@ static bool $T_fill_typed($w_shm_writer_t *writer, void *value, void *context) {
 }
 ",
         );
+        let schema: Vec<_> = schema.iter().map(|b| format!("{b:#x}")).collect();
+        source.push_str(&expand(&format!(
+            "\n// describes the type for the host\nstatic const uint8_t $T_schema[] = {{ {} }};\n",
+            schema.join(", ")
+        )));
         for (docs, signature, body) in functions {
             header.push_str(&expand(&format!("{docs}{signature};\n")));
             source.push_str(&expand(&format!("\n{signature} {{\n  {body}\n}}\n")));
@@ -378,12 +473,28 @@ fn name(state: &SharedMemory, ty: &Type) -> String {
             TypeDefKind::Result(r) => {
                 format!("result_{}_{}", optional(&r.ok), optional(&r.err))
             }
-            TypeDefKind::Record(_) => {
+            TypeDefKind::Tuple(t) => {
+                let types: Vec<_> = t.types.iter().map(|ty| name(state, ty)).collect();
+                format!("tuple{}_{}", types.len(), types.join("_"))
+            }
+            TypeDefKind::Record(_)
+            | TypeDefKind::Variant(_)
+            | TypeDefKind::Enum(_)
+            | TypeDefKind::Flags(_) => {
                 let name = state.resolve.types[*id].name.as_ref().unwrap();
-                format!("{}_{}", state.record_module(*id), name.to_snake_case())
+                format!("{}_{}", state.module(*id), name.to_snake_case())
             }
             _ => unreachable!("rejected by check_supported"),
         },
+    }
+}
+
+/// C type of the number identifying a case, or containing the flags
+fn tag_type(state: &SharedMemory, id: TypeId) -> &'static str {
+    match state.tag_size(id) {
+        1 => "uint8_t",
+        2 => "uint16_t",
+        _ => "uint32_t",
     }
 }
 
@@ -432,6 +543,13 @@ fn host_functions(sig_flattening: bool) -> String {
             "$x_borrow_memory_block_t block, $x_own_memory_block_t *ret",
             "block",
             Some("$x_result_own_memory_block_error_t"),
+        ),
+        (
+            "detach_checked",
+            "$x_method_memory_block_detach_checked",
+            "$x_borrow_memory_block_t block, uint32_t size, $w_list_u8_t *schema",
+            "block, size, schema",
+            None,
         ),
         (
             "read",

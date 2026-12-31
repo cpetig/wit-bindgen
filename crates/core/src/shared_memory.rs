@@ -35,6 +35,8 @@ use std::collections::{HashMap, HashSet};
 pub const EXCHANGE: &str = "test:shm/exchange";
 const BLOCK: &str = "memory-block";
 const RETURNED: &str = "returned";
+/// The crate `flat` has a separate type for each size
+const MAX_TUPLE: usize = 16;
 
 /// Original types of a function which uses shared memory
 #[derive(Clone)]
@@ -56,8 +58,9 @@ pub struct SharedMemory {
     funcs: HashMap<(String, String), TypedFunction>,
     /// unmodified copy, the types above refer to it
     pub resolve: Resolve,
-    /// records which need a flat counterpart, sorted: a record follows the ones it contains
-    pub records: IndexSet<TypeId>,
+    /// Types with a name (`record`, `variant`, `enum` and `flags`) which need a flat counterpart,
+    /// sorted: a type follows the ones it contains
+    pub named: IndexSet<TypeId>,
 }
 
 /// Change the signatures of the functions selected by `filters`: "all", interfaces
@@ -90,7 +93,7 @@ pub fn apply(
     let mut state = SharedMemory {
         funcs: HashMap::new(),
         resolve: resolve.clone(),
-        records: IndexSet::new(),
+        named: IndexSet::new(),
     };
     let mut used = HashSet::new();
     let mut selects = |interface: &str, func: &str| {
@@ -133,7 +136,7 @@ pub fn apply(
                 .map_err(|e| e.context(format!("`{interface}#{name}` can't use shared memory")))?;
             let Some(typed) = typed else { continue };
             for ty in typed.params.iter().chain([&typed.result]).flatten() {
-                collect_records(&state.resolve, ty, &mut state.records);
+                collect_named(&state.resolve, ty, &mut state.named);
             }
             let borrow = match borrow {
                 Some(borrow) => borrow,
@@ -299,6 +302,26 @@ fn check_supported(resolve: &Resolve, ty: &Type) -> Result<()> {
                     .map_err(|e| e.context(format!("field `{}`", f.name)))
             })
         }
+        TypeDefKind::Tuple(t) => {
+            if t.types.len() > MAX_TUPLE {
+                bail!("tuples with more than {MAX_TUPLE} elements are not implemented");
+            }
+            t.types
+                .iter()
+                .try_for_each(|ty| check_supported(resolve, ty))
+        }
+        TypeDefKind::Variant(v) => v.cases.iter().try_for_each(|c| {
+            c.ty.iter().try_for_each(|ty| {
+                check_supported(resolve, ty).map_err(|e| e.context(format!("case `{}`", c.name)))
+            })
+        }),
+        TypeDefKind::Enum(_) => Ok(()),
+        TypeDefKind::Flags(f) => {
+            if f.flags.len() > 32 {
+                bail!("more than 32 flags are not implemented");
+            }
+            Ok(())
+        }
         // The index of a handle is only valid in the table of one component. The host would have
         // to know the type of the contents to transfer it.
         kind @ (TypeDefKind::Handle(_) | TypeDefKind::Future(_) | TypeDefKind::Stream(_)) => bail!(
@@ -312,23 +335,34 @@ fn check_supported(resolve: &Resolve, ty: &Type) -> Result<()> {
     }
 }
 
-fn collect_records(resolve: &Resolve, ty: &Type, records: &mut IndexSet<TypeId>) {
+fn collect_named(resolve: &Resolve, ty: &Type, named: &mut IndexSet<TypeId>) {
     let Type::Id(id) = ty else { return };
+    if named.contains(id) {
+        return;
+    }
     match &resolve.types[*id].kind {
         TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => {
-            collect_records(resolve, ty, records)
+            collect_named(resolve, ty, named)
         }
         TypeDefKind::Result(r) => [&r.ok, &r.err]
             .into_iter()
             .flatten()
-            .for_each(|ty| collect_records(resolve, ty, records)),
+            .for_each(|ty| collect_named(resolve, ty, named)),
+        TypeDefKind::Tuple(t) => (t.types.iter()).for_each(|ty| collect_named(resolve, ty, named)),
         TypeDefKind::Record(r) => {
-            if !records.contains(id) {
-                for field in r.fields.iter() {
-                    collect_records(resolve, &field.ty, records);
-                }
-                records.insert(*id);
+            for field in r.fields.iter() {
+                collect_named(resolve, &field.ty, named);
             }
+            named.insert(*id);
+        }
+        TypeDefKind::Variant(v) => {
+            for ty in v.cases.iter().filter_map(|c| c.ty.as_ref()) {
+                collect_named(resolve, ty, named);
+            }
+            named.insert(*id);
+        }
+        TypeDefKind::Enum(_) | TypeDefKind::Flags(_) => {
+            named.insert(*id);
         }
         _ => {}
     }
@@ -391,7 +425,7 @@ impl SharedMemory {
     }
 
     /// Unique name of the interface or world defining a type, in snake case
-    pub fn record_module(&self, id: TypeId) -> String {
+    pub fn module(&self, id: TypeId) -> String {
         let name = match self.resolve.types[id].owner {
             TypeOwner::Interface(id) => {
                 let interface = &self.resolve.interfaces[id];
@@ -415,7 +449,7 @@ impl SharedMemory {
                 }
             }
             TypeOwner::World(id) => self.resolve.worlds[id].name.clone(),
-            TypeOwner::None => unreachable!("records have an owner"),
+            TypeOwner::None => unreachable!("named types have an owner"),
         };
         // the separators `:/@.` become underscores as well
         name.to_snake_case()
@@ -432,25 +466,139 @@ impl SharedMemory {
             Type::ErrorContext => unreachable!("rejected by check_supported"),
             Type::Id(id) => *id,
         };
-        // a discriminant followed by one of the payloads
-        let variant = |payloads: &[Option<Type>]| {
-            let (size, align) = (payloads.iter().flatten().map(|ty| self.size_align(ty)))
+        // a discriminant (of size `tag`) followed by one of the payloads
+        let variant = |tag: u32, payloads: &[Option<Type>]| {
+            let (size, payload_align) = (payloads.iter().flatten().map(|ty| self.size_align(ty)))
                 .fold((0, 1), |a, b| (a.0.max(b.0), a.1.max(b.1)));
-            ((align + size).next_multiple_of(align), align)
+            let align = tag.max(payload_align);
+            let end = tag.next_multiple_of(payload_align) + size;
+            (end.next_multiple_of(align), align)
+        };
+        let sequence = |types: &mut dyn Iterator<Item = &Type>| {
+            let (size, align) = types.fold((0u32, 1), |(pos, max), ty| {
+                let (size, align) = self.size_align(ty);
+                (pos.next_multiple_of(align) + size, max.max(align))
+            });
+            (size.next_multiple_of(align), align)
         };
         match &self.resolve.types[id].kind {
             TypeDefKind::Type(ty) => self.size_align(ty),
             TypeDefKind::List(_) => (8, 4),
-            TypeDefKind::Option(ty) => variant(&[Some(*ty)]),
-            TypeDefKind::Result(r) => variant(&[r.ok, r.err]),
-            TypeDefKind::Record(r) => {
-                let (size, align) = r.fields.iter().fold((0u32, 1), |(pos, max), field| {
-                    let (size, align) = self.size_align(&field.ty);
-                    (pos.next_multiple_of(align) + size, max.max(align))
-                });
-                (size.next_multiple_of(align), align)
+            TypeDefKind::Option(ty) => variant(1, &[Some(*ty)]),
+            TypeDefKind::Result(r) => variant(1, &[r.ok, r.err]),
+            TypeDefKind::Record(r) => sequence(&mut r.fields.iter().map(|f| &f.ty)),
+            TypeDefKind::Tuple(t) => sequence(&mut t.types.iter()),
+            TypeDefKind::Variant(v) => {
+                let payloads: Vec<_> = v.cases.iter().map(|c| c.ty).collect();
+                variant(self.tag_size(id), &payloads)
+            }
+            TypeDefKind::Enum(_) | TypeDefKind::Flags(_) => {
+                let size = self.tag_size(id);
+                (size, size)
             }
             _ => unreachable!("rejected by check_supported"),
+        }
+    }
+
+    /// Description of a type for the host, which checks the contents of a block. This is similar to
+    /// the binary format of component model types, but nested types are included in place and
+    /// there are no names. The module `schema` of the crate `flat` defines the format.
+    pub fn schema(&self, ty: &Type) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_schema(ty, &mut out);
+        out
+    }
+
+    fn write_schema(&self, ty: &Type, out: &mut Vec<u8>) {
+        fn number(out: &mut Vec<u8>, mut value: usize) {
+            while value >= 0x80 {
+                out.push(value as u8 | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+        }
+        let optional = |ty: &Option<Type>, out: &mut Vec<u8>| {
+            out.push(ty.is_some() as u8);
+            if let Some(ty) = ty {
+                self.write_schema(ty, out);
+            }
+        };
+        let id = match ty {
+            Type::Bool => return out.push(0x7f),
+            Type::S8 => return out.push(0x7e),
+            Type::U8 => return out.push(0x7d),
+            Type::S16 => return out.push(0x7c),
+            Type::U16 => return out.push(0x7b),
+            Type::S32 => return out.push(0x7a),
+            Type::U32 => return out.push(0x79),
+            Type::S64 => return out.push(0x78),
+            Type::U64 => return out.push(0x77),
+            Type::F32 => return out.push(0x76),
+            Type::F64 => return out.push(0x75),
+            Type::Char => return out.push(0x74),
+            Type::String => return out.push(0x73),
+            Type::ErrorContext => unreachable!("rejected by check_supported"),
+            Type::Id(id) => *id,
+        };
+        match &self.resolve.types[id].kind {
+            TypeDefKind::Type(ty) => self.write_schema(ty, out),
+            TypeDefKind::List(ty) => {
+                out.push(0x70);
+                self.write_schema(ty, out);
+            }
+            TypeDefKind::Option(ty) => {
+                out.push(0x6b);
+                self.write_schema(ty, out);
+            }
+            TypeDefKind::Result(r) => {
+                out.push(0x6a);
+                optional(&r.ok, out);
+                optional(&r.err, out);
+            }
+            TypeDefKind::Record(r) => {
+                out.push(0x72);
+                number(out, r.fields.len());
+                r.fields.iter().for_each(|f| self.write_schema(&f.ty, out));
+            }
+            // the layout is the same as for a record
+            TypeDefKind::Tuple(t) => {
+                out.push(0x72);
+                number(out, t.types.len());
+                t.types.iter().for_each(|ty| self.write_schema(ty, out));
+            }
+            TypeDefKind::Variant(v) => {
+                out.push(0x71);
+                number(out, v.cases.len());
+                v.cases.iter().for_each(|c| optional(&c.ty, out));
+            }
+            TypeDefKind::Enum(e) => {
+                out.push(0x6d);
+                number(out, e.cases.len());
+            }
+            TypeDefKind::Flags(f) => {
+                out.push(0x6e);
+                number(out, f.flags.len());
+            }
+            _ => unreachable!("rejected by check_supported"),
+        }
+    }
+
+    /// Size of the number which identifies the case of a `variant` or `enum`, or stores `flags`
+    pub fn tag_size(&self, id: TypeId) -> u32 {
+        let int = match &self.resolve.types[id].kind {
+            TypeDefKind::Variant(v) => v.tag(),
+            TypeDefKind::Enum(e) => e.tag(),
+            TypeDefKind::Flags(f) => match f.repr() {
+                FlagsRepr::U8 => Int::U8,
+                FlagsRepr::U16 => Int::U16,
+                FlagsRepr::U32(_) => Int::U32,
+            },
+            _ => unreachable!("not a named type with a tag"),
+        };
+        match int {
+            Int::U8 => 1,
+            Int::U16 => 2,
+            Int::U32 | Int::U64 => 4,
         }
     }
 
@@ -461,6 +609,7 @@ impl SharedMemory {
             Type::Id(id) => match &self.resolve.types[*id].kind {
                 TypeDefKind::Type(ty) => self.always_valid(ty),
                 TypeDefKind::Record(r) => r.fields.iter().all(|f| self.always_valid(&f.ty)),
+                TypeDefKind::Tuple(t) => t.types.iter().all(|ty| self.always_valid(ty)),
                 _ => false,
             },
             _ => true,

@@ -33,7 +33,7 @@ typedef struct $w_shm_reader_t {
 void $w_shm_close($w_shm_reader_t *reader);
 
 // Creates a value in place. New elements are zero initialized, which is a valid value for every
-// type: empty, no value, false or 0. An error is remembered in `status`, so it is sufficient to
+// type: empty, no value, false, 0, or the first case. An error is remembered in `status`, so it is sufficient to
 // check the pointers returned by `T_allocate`.
 typedef struct $w_shm_writer_t {
   $x_borrow_memory_block_t block;

@@ -14,13 +14,15 @@ const SHM: &str = "
         type bytes = u32;
         record memory-area { addr: address, size: bytes }
         flags attach-options { write, shared }
-        enum error { no-storage, busy, wrong-size, internal, read-only, overlap, out-of-range, empty }
+        enum error { no-storage, busy, wrong-size, internal, read-only, overlap, out-of-range, empty, invalid }
         record block-layout { size: bytes, valid: bytes, alignment: bytes, prefer-attach: bool }
         resource memory-block {
             constructor(size: bytes);
             clone: func() -> memory-block;
             attach: func(opt: attach-options) -> result<memory-area, error>;
             detach: func(consumed: bytes);
+            detach-checked: func(consumed: bytes, schema: list<u8>) -> result<_, error>;
+            is-checked: func(schema: list<u8>) -> bool;
             minimum-size: func() -> bytes;
             add-storage: static func(buffer: memory-area) -> result<_, error>;
             lease: func() -> result<memory-block, error>;

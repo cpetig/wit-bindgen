@@ -134,7 +134,7 @@ void $w_shm_close($w_shm_reader_t *reader) {
 }
 
 // `check` can be NULL
-static $w_shm_status_t $w_shm_read($x_borrow_memory_block_t block, $w_shm_reader_t *reader, const void **value, size_t size, size_t align, $w_shm_check_t check) {
+static $w_shm_status_t $w_shm_read($x_borrow_memory_block_t block, $w_shm_reader_t *reader, const void **value, size_t size, size_t align, $w_shm_check_t check, const uint8_t *schema, size_t schema_len) {
   $w_shm_status_t status = $W_SHM_OK;
   $x_memory_area_t area;
   $x_block_layout_t layout;
@@ -172,7 +172,9 @@ static $w_shm_status_t $w_shm_read($x_borrow_memory_block_t block, $w_shm_reader
     if (area.size >= size && (uintptr_t) start % align == 0) {
       checker.end = start + area.size;
       checker.budget = area.size - size;
-      if (check == NULL || check(&checker, start)) {
+      // perhaps the host did this already, see `$w_shm_finish`
+      $w_list_u8_t type = { (uint8_t *) schema, schema_len };
+      if (check == NULL || $x_method_memory_block_is_checked(block, &type) || check(&checker, start)) {
         *value = start;
         return $W_SHM_OK;
       }
@@ -252,16 +254,23 @@ static $w_shm_status_t $w_shm_create($w_shm_writer_t *writer, $x_borrow_memory_b
   return writer->status;
 }
 
-static $w_shm_status_t $w_shm_finish($w_shm_writer_t *writer) {
-  if (writer->start != NULL) {
-    $x_method_memory_block_detach(writer->block, writer->status == $W_SHM_OK ? writer->used : 0);
-    writer->start = NULL;
+// The host checks the contents, so that the readers don't have to
+static $w_shm_status_t $w_shm_finish($w_shm_writer_t *writer, const uint8_t *schema, size_t schema_len) {
+  if (writer->start != NULL && writer->status == $W_SHM_OK) {
+    $w_list_u8_t type = { (uint8_t *) schema, schema_len };
+    writer->status = $w_shm_host_detach_checked(writer->block, writer->used, &type);
+    if (writer->status == $W_SHM_HOST_ERROR($X_ERROR_INVALID)) {
+      writer->status = $W_SHM_INVALID;
+    }
+  } else if (writer->start != NULL) {
+    $x_method_memory_block_detach(writer->block, 0);
   }
+  writer->start = NULL;
   return writer->status;
 }
 
-static $w_shm_status_t $w_shm_publish($w_shm_writer_t *writer, $x_own_memory_block_t *block) {
-  $w_shm_status_t status = $w_shm_finish(writer);
+static $w_shm_status_t $w_shm_publish($w_shm_writer_t *writer, const uint8_t *schema, size_t schema_len, $x_own_memory_block_t *block) {
+  $w_shm_status_t status = $w_shm_finish(writer, schema, schema_len);
   return status == $W_SHM_OK ? $w_shm_host_lease(writer->block, block) : status;
 }
 
@@ -285,19 +294,19 @@ static $w_shm_status_t $w_shm_receive($x_borrow_memory_block_t buffer, const $x_
 typedef bool (*$w_shm_fill_t)($w_shm_writer_t *writer, void *value, void *context);
 
 __attribute__((unused))
-static $w_shm_status_t $w_shm_write($w_shm_writer_t *writer, $x_borrow_memory_block_t buffer, size_t size, size_t align, $w_shm_fill_t fill, void *context) {
+static $w_shm_status_t $w_shm_write($w_shm_writer_t *writer, $x_borrow_memory_block_t buffer, size_t size, size_t align, const uint8_t *schema, size_t schema_len, $w_shm_fill_t fill, void *context) {
   void *value;
   $w_shm_status_t status = $w_shm_create(writer, buffer, &value, size, align);
   if (status == $W_SHM_OK && !fill(writer, value, context) && writer->status == $W_SHM_OK) {
     writer->status = $W_SHM_INVALID;
   }
-  return $w_shm_finish(writer);
+  return $w_shm_finish(writer, schema, schema_len);
 }
 
 __attribute__((unused))
-static $w_shm_status_t $w_shm_reply($x_borrow_memory_block_t buffer, size_t size, size_t align, $w_shm_fill_t fill, void *context, $x_returned_t *ret) {
+static $w_shm_status_t $w_shm_reply($x_borrow_memory_block_t buffer, size_t size, size_t align, const uint8_t *schema, size_t schema_len, $w_shm_fill_t fill, void *context, $x_returned_t *ret) {
   $w_shm_writer_t writer;
-  $w_shm_status_t status = $w_shm_write(&writer, buffer, size, align, fill, context);
+  $w_shm_status_t status = $w_shm_write(&writer, buffer, size, align, schema, schema_len, fill, context);
   if (status == $W_SHM_OK) {
     ret->tag = $X_RETURNED_IN_PLACE;
     return status;
@@ -309,7 +318,7 @@ static $w_shm_status_t $w_shm_reply($x_borrow_memory_block_t buffer, size_t size
     capacity *= 2;
     $x_own_memory_block_t larger = $x_constructor_memory_block(capacity);
     $x_own_memory_block_t lease;
-    status = $w_shm_write(&writer, $x_borrow_memory_block(larger), size, align, fill, context);
+    status = $w_shm_write(&writer, $x_borrow_memory_block(larger), size, align, schema, schema_len, fill, context);
     if (status == $W_SHM_OK) {
       status = $w_shm_host_lease($x_borrow_memory_block(larger), &lease);
     }

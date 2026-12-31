@@ -12,6 +12,14 @@ use std::fmt::Write as _;
 use wit_bindgen_core::shared_memory::{EXCHANGE, SharedMemory, TypedFunction};
 use wit_bindgen_core::{Source, shared_memory, uwrite, uwriteln, wit_parser::*};
 
+/// Formats before writing: `Source` removes spaces at the start of each piece with several lines
+macro_rules! lines {
+    ($src:expr, $($arg:tt)*) => {{
+        $src.push_str(&format!($($arg)*));
+        $src.push_str("\n");
+    }};
+}
+
 /// Inherent methods of `flat::View` win over the generated accessors of records
 const RESERVED_ACCESSORS: &[&str] = &["new", "len", "as_ptr", "field", "clone"];
 
@@ -62,11 +70,20 @@ fn flat_type(shm: &SharedMemory, ty: &Type, flat: &str, root: &str) -> String {
             TypeDefKind::Result(r) => {
                 format!("{flat}::Result<{}, {}>", optional(&r.ok), optional(&r.err))
             }
-            TypeDefKind::Record(_) => {
+            TypeDefKind::Tuple(t) => {
+                let types: Vec<_> = (t.types.iter())
+                    .map(|ty| flat_type(shm, ty, flat, root))
+                    .collect();
+                format!("{flat}::Tuple{}<{}>", types.len(), types.join(", "))
+            }
+            TypeDefKind::Record(_)
+            | TypeDefKind::Variant(_)
+            | TypeDefKind::Enum(_)
+            | TypeDefKind::Flags(_) => {
                 let name = shm.resolve.types[*id].name.as_ref().unwrap();
                 format!(
                     "{root}flat_types::{}::{}",
-                    shm.record_module(*id),
+                    shm.module(*id),
                     name.to_upper_camel_case()
                 )
             }
@@ -76,26 +93,32 @@ fn flat_type(shm: &SharedMemory, ty: &Type, flat: &str, root: &str) -> String {
 }
 
 /// The module `flat_types`
-fn records(shm: &SharedMemory, flat: &str) -> Source {
+fn named_types(shm: &SharedMemory, flat: &str) -> Source {
     let mut src = Source::default();
-    if shm.records.is_empty() {
+    if shm.named.is_empty() {
         return src;
     }
     let mut modules: Vec<(String, Vec<TypeId>)> = Vec::new();
-    for id in shm.records.iter() {
-        let module = shm.record_module(*id);
+    for id in shm.named.iter() {
+        let module = shm.module(*id);
         match modules.iter_mut().find(|(name, _)| *name == module) {
             Some((_, ids)) => ids.push(*id),
             None => modules.push((module, vec![*id])),
         }
     }
-    uwriteln!(src, "/// Layout of records inside of shared memory");
+    uwriteln!(src, "/// Layout of types inside of shared memory");
     uwriteln!(src, "#[allow(dead_code, clippy::all)]");
     uwriteln!(src, "pub mod flat_types {{");
     for (module, ids) in modules {
         uwriteln!(src, "pub mod {module} {{");
         for id in ids {
-            record(shm, &mut src, id, flat);
+            match &shm.resolve.types[id].kind {
+                TypeDefKind::Record(r) => record(shm, &mut src, id, r, flat),
+                TypeDefKind::Variant(v) => variant(shm, &mut src, id, v, flat),
+                TypeDefKind::Enum(e) => enum_(shm, &mut src, id, e, flat),
+                TypeDefKind::Flags(f) => flags(shm, &mut src, id, f, flat),
+                _ => unreachable!("not a named type"),
+            }
         }
         uwriteln!(src, "}}");
     }
@@ -103,16 +126,212 @@ fn records(shm: &SharedMemory, flat: &str) -> Source {
     src
 }
 
-fn record(shm: &SharedMemory, src: &mut Source, id: TypeId, flat: &str) {
-    let TypeDef {
-        name: Some(name),
-        kind: TypeDefKind::Record(record),
-        ..
-    } = &shm.resolve.types[id]
-    else {
-        unreachable!()
+fn type_name(shm: &SharedMemory, id: TypeId) -> String {
+    let name = shm.resolve.types[id].name.as_ref();
+    name.unwrap().to_upper_camel_case()
+}
+
+fn assert_layout(shm: &SharedMemory, src: &mut Source, id: TypeId, name: &str) {
+    let (size, align) = shm.size_align(&Type::Id(id));
+    uwriteln!(
+        src,
+        "const _: () = assert!(::core::mem::size_of::<{name}>() == {size}
+            && ::core::mem::align_of::<{name}>() == {align});"
+    );
+}
+
+/// Rust type of the number identifying a case, or containing the flags
+fn tag_type(shm: &SharedMemory, id: TypeId) -> &'static str {
+    match shm.tag_size(id) {
+        1 => "u8",
+        2 => "u16",
+        _ => "u32",
+    }
+}
+
+fn enum_(shm: &SharedMemory, src: &mut Source, id: TypeId, e: &Enum, flat: &str) {
+    let (name, raw) = (type_name(shm, id), tag_type(shm, id));
+    let cases: Vec<String> = (e.cases.iter())
+        .map(|c| c.name.to_upper_camel_case())
+        .collect();
+    lines!(
+        src,
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr({raw})]
+        pub enum {name} {{ {} }}
+        impl {flat}::Scalar for {name} {{
+            type Raw = {raw};
+            fn from_raw(raw: u32) -> ::core::option::Option<Self> {{
+                const CASES: &[{name}] = &[{}];
+                CASES.get(raw as usize).copied()
+            }}
+            fn into_raw(self) -> u32 {{ self as u32 }}
+            const SCHEMA: &'static [u8] = &{:?};
+        }}",
+        cases.join(", "),
+        cases
+            .iter()
+            .map(|c| format!("{name}::{c}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        shm.schema(&Type::Id(id)),
+    );
+    assert_layout(shm, src, id, &name);
+}
+
+fn flags(shm: &SharedMemory, src: &mut Source, id: TypeId, f: &Flags, flat: &str) {
+    let (name, raw) = (type_name(shm, id), tag_type(shm, id));
+    let all = (1u64 << f.flags.len()) - 1;
+    lines!(
+        src,
+        "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        #[repr(transparent)]
+        pub struct {name}({raw});
+        impl {name} {{"
+    );
+    for (i, flag) in f.flags.iter().enumerate() {
+        let flag = flag.name.to_shouty_snake_case();
+        lines!(src, "pub const {flag}: Self = Self(1 << {i});");
+    }
+    lines!(
+        src,
+        "pub const fn empty() -> Self {{ Self(0) }}
+            pub const fn contains(self, other: Self) -> bool {{ self.0 & other.0 == other.0 }}
+            pub const fn bits(self) -> {raw} {{ self.0 }}
+        }}
+        impl ::core::ops::BitOr for {name} {{
+            type Output = Self;
+            fn bitor(self, other: Self) -> Self {{ Self(self.0 | other.0) }}
+        }}
+        impl {flat}::Scalar for {name} {{
+            type Raw = {raw};
+            fn from_raw(raw: u32) -> ::core::option::Option<Self> {{
+                (raw & !{all:#x} == 0).then_some(Self(raw as {raw}))
+            }}
+            fn into_raw(self) -> u32 {{ self.0 as u32 }}
+            const SCHEMA: &'static [u8] = &{:?};
+        }}",
+        shm.schema(&Type::Id(id))
+    );
+    assert_layout(shm, src, id, &name);
+}
+
+/// The method describing this type for the host
+fn schema(shm: &SharedMemory, id: TypeId, flat: &str) -> String {
+    format!(
+        "fn schema(out: &mut {flat}::schema::Bytes) {{ out.extend({:?}); }}",
+        shm.schema(&Type::Id(id))
+    )
+}
+
+fn variant(shm: &SharedMemory, src: &mut Source, id: TypeId, v: &Variant, flat: &str) {
+    let (name, tag) = (type_name(shm, id), tag_type(shm, id));
+    // the case, its name as a type, and the type of the payload
+    let cases: Vec<(&Case, String, String)> = (v.cases.iter())
+        .map(|c| {
+            let ty = match &c.ty {
+                Some(ty) => flat_type(shm, ty, flat, "super::super::"),
+                None => "()".to_string(),
+            };
+            (c, c.name.to_upper_camel_case(), ty)
+        })
+        .collect();
+    let payload = format!("::core::mem::offset_of!({name}, payload)");
+
+    lines!(
+        src,
+        "#[derive(Clone, Copy)]\n#[repr(C)]\npub union {name}Payload {{"
+    );
+    for (i, (_, _, ty)) in cases.iter().enumerate() {
+        lines!(src, "case{i}: {ty},");
+    }
+    lines!(
+        src,
+        "}}
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        pub struct {name} {{ discriminant: {tag}, payload: {name}Payload }}
+        impl {flat}::Flat for {name} {{
+            fn check(view: {flat}::View<'_, Self>, checker: &mut {flat}::Checker) -> bool {{
+                match view.discriminant::<{tag}>() {{"
+    );
+    for (i, (_, _, ty)) in cases.iter().enumerate() {
+        lines!(src, "{i} => checker.nested(view.field::<{ty}>({payload})),");
+    }
+    lines!(src, "_ => false,\n}}\n}}");
+    lines!(src, "{}\n}}", schema(shm, id, flat));
+    assert_layout(shm, src, id, &name);
+
+    let has_payload = v.cases.iter().any(|c| c.ty.is_some());
+    let lifetime = if has_payload { "<'a>" } else { "" };
+    lines!(
+        src,
+        "/// The case of a [`{name}`] and its contents\npub enum {name}Case{lifetime} {{"
+    );
+    for (case, rust, ty) in cases.iter() {
+        match case.ty {
+            Some(_) => lines!(src, "{rust}({flat}::View<'a, {ty}>),"),
+            None => lines!(src, "{rust},"),
+        }
+    }
+    lines!(
+        src,
+        "}}
+        pub trait {name}View<'a> {{
+            /// Read the value in place, panics if it isn't valid
+            fn get(&self) -> {name}Case{lifetime};
+        }}
+        impl<'a> {name}View<'a> for {flat}::View<'a, {name}> {{
+            fn get(&self) -> {name}Case{lifetime} {{
+                match self.discriminant::<{tag}>() {{"
+    );
+    for (i, (case, rust, _)) in cases.iter().enumerate() {
+        match case.ty {
+            Some(_) => lines!(src, "{i} => {name}Case::{rust}(self.field({payload})),"),
+            None => lines!(src, "{i} => {name}Case::{rust},"),
+        }
+    }
+    lines!(src, "_ => panic!(\"invalid discriminant\"),\n}}\n}}\n}}");
+
+    let signature = |case: &Case, ty: &str| {
+        let f = match case.ty {
+            Some(_) => format!(
+                ", f: impl for<'s> FnOnce({flat}::Creator<'s, {ty}>)
+                    -> ::core::result::Result<{flat}::View<'s, {ty}>, {flat}::Error>"
+            ),
+            None => String::new(),
+        };
+        format!(
+            "fn set_{}(self{f}) -> ::core::result::Result<{flat}::View<'a, {name}>, {flat}::Error>",
+            case.name.to_snake_case()
+        )
     };
-    let name = name.to_upper_camel_case();
+    lines!(src, "/// Create one of the cases in place");
+    lines!(src, "pub trait {name}Creator<'a>: Sized {{");
+    for (case, _, ty) in cases.iter() {
+        lines!(src, "{};", signature(case, ty));
+    }
+    lines!(
+        src,
+        "}}\nimpl<'a> {name}Creator<'a> for {flat}::Creator<'a, {name}> {{"
+    );
+    for (i, (case, _, ty)) in cases.iter().enumerate() {
+        let f = if case.ty.is_some() {
+            "f"
+        } else {
+            "|w| w.unit()"
+        };
+        lines!(
+            src,
+            "{} {{ self.case::<{tag}, {ty}>({i}, {payload}, {f}) }}",
+            signature(case, ty)
+        );
+    }
+    lines!(src, "}}");
+}
+
+fn record(shm: &SharedMemory, src: &mut Source, id: TypeId, record: &Record, flat: &str) {
+    let name = type_name(shm, id);
     let fields: Vec<(String, String)> = record
         .fields
         .iter()
@@ -128,6 +347,26 @@ fn record(shm: &SharedMemory, src: &mut Source, id: TypeId, flat: &str) {
         uwriteln!(src, "{field}: {ty},");
     }
     uwriteln!(src, "}}");
+
+    let all = |f: &dyn Fn(&(String, String)) -> String| {
+        fields.iter().map(f).collect::<Vec<_>>().join(" && ")
+    };
+    uwriteln!(
+        src,
+        "impl {flat}::Flat for {name} {{
+            const ALWAYS_VALID: bool = {};
+            fn check(view: {flat}::View<'_, Self>, checker: &mut {flat}::Checker) -> bool {{
+                {}
+            }}
+            {}
+        }}",
+        all(&|(_, ty)| format!("<{ty} as {flat}::Flat>::ALWAYS_VALID")),
+        all(&|(field, ty)| format!(
+            "checker.nested(view.field::<{ty}>(::core::mem::offset_of!({name}, {field})))"
+        )),
+        schema(shm, id, flat),
+    );
+    assert_layout(shm, src, id, &name);
 
     let accessor = |field: &str| {
         let suffix = if RESERVED_ACCESSORS.contains(&field) {
@@ -225,7 +464,7 @@ impl RustWasm {
     pub(crate) fn finish_shared_memory(&mut self) {
         if let Some(state) = &self.shared_memory {
             let flat = format!("{}::flat", self.shared_memory_path());
-            let src = records(state, &flat);
+            let src = named_types(state, &flat);
             self.src.push_str(&src);
         }
     }

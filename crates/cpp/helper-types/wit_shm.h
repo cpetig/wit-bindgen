@@ -9,7 +9,10 @@
 // `Block<T>`, `Buffer`, `Input<T>`, `Output<T>` and `Reply<T>` next to the `MemoryBlock` of the host
 // interface, these are the names to use.
 #pragma once
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +22,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -67,12 +71,49 @@ inline bool valid_utf8(const uint8_t *p, size_t len) {
 }
 
 template <class T> constexpr bool always_valid_impl() {
-  if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, char32_t>) {
+  if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, char32_t> || std::is_enum_v<T>) {
     return false;
   } else if constexpr (std::is_arithmetic_v<T>) {
     return true;
   } else {
     return T::kAlwaysValid;
+  }
+}
+
+template <size_t... N> constexpr auto concat(const std::array<uint8_t, N> &...parts) {
+  std::array<uint8_t, (N + ... + 0)> result{};
+  auto out = result.begin();
+  ((out = std::copy(parts.begin(), parts.end(), out)), ...);
+  return result;
+}
+
+constexpr auto bytes(std::convertible_to<int> auto... values) {
+  return std::array<uint8_t, sizeof...(values)>{static_cast<uint8_t>(values)...};
+}
+
+/// Description of a type for the host, see `SharedMemory::schema` of wit-bindgen
+template <class T> constexpr auto schema() {
+  if constexpr (std::is_same_v<T, bool>) {
+    return bytes(0x7f);
+  } else if constexpr (std::is_same_v<T, char32_t>) {
+    return bytes(0x74);
+  } else if constexpr (std::is_enum_v<T>) {
+    // generated next to the type
+    return FlatSchema(T{});
+  } else if constexpr (std::is_floating_point_v<T>) {
+    return bytes(sizeof(T) == 4 ? 0x76 : 0x75);
+  } else if constexpr (std::is_integral_v<T>) {
+    // s8 to u64
+    return bytes(0x7e - 2 * std::countr_zero(sizeof(T)) - (std::is_unsigned_v<T> ? 1 : 0));
+  } else {
+    return T::Schema();
+  }
+}
+template <class T> constexpr auto optional_schema() {
+  if constexpr (std::is_void_v<T>) {
+    return bytes(0);
+  } else {
+    return concat(bytes(1), schema<T>());
   }
 }
 } // namespace detail
@@ -108,6 +149,11 @@ public:
       uint32_t c;
       std::memcpy(&c, p, sizeof(c));
       return c < 0xd800 || (c >= 0xe000 && c <= 0x10ffff);
+    } else if constexpr (std::is_enum_v<T>) {
+      // `enum` or `flags`, this function is generated next to the type
+      T value;
+      std::memcpy(&value, p, sizeof(value));
+      return FlatValid(value);
     } else {
       return T::Check(*this, p);
     }
@@ -155,6 +201,7 @@ public:
     const uint8_t *data = c.Elements(p, self->offset_, self->length_, 1, 1);
     return data != nullptr && detail::valid_utf8(data, self->length_);
   }
+  static constexpr auto Schema() { return detail::bytes(0x73); }
 };
 
 /// `list<T>`
@@ -196,6 +243,7 @@ public:
     }
     return true;
   }
+  static constexpr auto Schema() { return detail::concat(detail::bytes(0x70), detail::schema<T>()); }
 };
 
 /// `option<T>`, without a value unless you call `emplace`
@@ -225,6 +273,7 @@ public:
   static bool Check(Checker &c, const uint8_t *p) {
     return *p == 0 || (*p == 1 && c.Check<T>(p + offsetof(Option, value_)));
   }
+  static constexpr auto Schema() { return detail::concat(detail::bytes(0x6b), detail::schema<T>()); }
 };
 
 namespace detail {
@@ -298,10 +347,61 @@ public:
     }
     return false;
   }
+  static constexpr auto Schema() {
+    return detail::concat(detail::bytes(0x6a), detail::optional_schema<T>(),
+                          detail::optional_schema<E>());
+  }
+};
+
+/// `tuple<...>`, use `Get<0>()` or a structured binding (by reference: `auto &[a, b] = tuple`)
+template <class... Ts> class Tuple {
+  static constexpr size_t kSize = sizeof...(Ts);
+  static constexpr size_t kAlign = std::max({alignof(Ts)...});
+  // the additional element is the end
+  static constexpr std::array<size_t, kSize + 1> kOffsets = [] {
+    constexpr size_t sizes[] = {sizeof(Ts)...}, aligns[] = {alignof(Ts)..., kAlign};
+    std::array<size_t, kSize + 1> result{};
+    size_t position = 0;
+    for (size_t i = 0; i <= kSize; ++i) {
+      result[i] = position = (position + aligns[i] - 1) / aligns[i] * aligns[i];
+      if (i < kSize)
+        position += sizes[i];
+    }
+    return result;
+  }();
+  alignas(kAlign) uint8_t storage_[kOffsets[kSize]];
+
+public:
+  template <size_t I> using Element = std::tuple_element_t<I, std::tuple<Ts...>>;
+  static constexpr bool kAlwaysValid = (always_valid<Ts> && ...);
+  Tuple() = default;
+  // lists are located relative to this object
+  Tuple(const Tuple &) = delete;
+  Tuple &operator=(const Tuple &) = delete;
+
+  template <size_t I> const Element<I> &Get() const {
+    return *reinterpret_cast<const Element<I> *>(storage_ + kOffsets[I]);
+  }
+  template <size_t I> Element<I> &Get() {
+    return *reinterpret_cast<Element<I> *>(storage_ + kOffsets[I]);
+  }
+  // for structured bindings
+  template <size_t I> const Element<I> &get() const { return Get<I>(); }
+  template <size_t I> Element<I> &get() { return Get<I>(); }
+
+  static bool Check(Checker &c, const uint8_t *p) {
+    return [&]<size_t... I>(std::index_sequence<I...>) {
+      return (c.Check<Ts>(p + kOffsets[I]) && ...);
+    }(std::index_sequence_for<Ts...>());
+  }
+  static constexpr auto Schema() {
+    static_assert(kSize < 128);
+    return detail::concat(detail::bytes(0x72, static_cast<int>(kSize)), detail::schema<Ts>()...);
+  }
 };
 
 /// Creates a value in place. New elements are zero initialized, which is a valid value for every
-/// type: empty, `none`, `false` or 0.
+/// type: empty, `none`, `false`, 0, or the first case.
 ///
 /// An error is remembered, so it is sufficient to check the pointer returned by `Allocate`.
 class Writer {
@@ -388,6 +488,8 @@ private:
   size_t used_ = 0;
   Status status_ = Status::kOk;
 };
+/// Describes a type for the host, which checks the contents after writing
+template <class T> inline constexpr auto schema = detail::schema<T>();
 } // namespace flat
 
 namespace shm {
@@ -500,9 +602,16 @@ Expected<void> write(const typename X::MemoryBlock &block, F &f) {
   const bool success = root != nullptr && f(writer, *root);
   const auto status = writer.status();
   const bool complete = success && status == flat::Writer::Status::kOk;
-  block.Detach(complete ? static_cast<uint32_t>(writer.size()) : 0);
-  if (complete)
-    return {};
+  if (complete) {
+    // the host checks the contents, so that the readers don't have to
+    auto checked = block.DetachChecked(static_cast<uint32_t>(writer.size()), flat::schema<T>);
+    if (checked.has_value())
+      return {};
+    if (checked.error() == X::Error::kInvalid)
+      return fail(CallError::Kind::kInvalid);
+    return host_error(checked.error());
+  }
+  block.Detach(0);
   return fail(status == flat::Writer::Status::kTooSmall ? CallError::Kind::kTooSmall
                                                         : CallError::Kind::kInvalid);
 }
@@ -569,7 +678,8 @@ public:
         return detail::host_error(read.error());
       start = static_cast<const uint8_t *>(result.copy_);
     }
-    if (!flat::Checker(start, size).template Root<T>(start))
+    // perhaps the host did this already, see `write`
+    if (!block.IsChecked(flat::schema<T>) && !flat::Checker(start, size).template Root<T>(start))
       return detail::fail(CallError::Kind::kInvalid);
     result.value_ = reinterpret_cast<const T *>(start);
     return result;
@@ -738,3 +848,9 @@ typename X::Returned into_returned(Expected<Reply<T, X>> &&reply) {
 } // namespace detail
 } // namespace shm
 } // namespace wit
+
+template <class... Ts>
+struct std::tuple_size<wit::flat::Tuple<Ts...>> : std::integral_constant<size_t, sizeof...(Ts)> {};
+template <size_t I, class... Ts> struct std::tuple_element<I, wit::flat::Tuple<Ts...>> {
+  using type = std::tuple_element_t<I, std::tuple<Ts...>>;
+};

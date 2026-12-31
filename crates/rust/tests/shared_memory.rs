@@ -64,6 +64,31 @@ fn import_and_export() {
     }
 }
 
+/// Compiling and using them is a part of <https://github.com/cpetig/wasm-shm-test>
+#[test]
+fn all_kinds_of_types() {
+    let src = generate(
+        "interface i {
+            enum e { x, y }
+            flags f9 { a, b, c, d, e, f, g, h, i }
+            variant v { none, some(tuple<e, list<f9>>) }
+            f: func(l: list<v>);
+        }
+        world w { import i; }",
+        "all",
+    )
+    .unwrap();
+    for expected in [
+        "pub enum E {",
+        "pub struct F9(u16);",
+        "pub enum VCase<'a> {",
+        "wasm_shm::flat::Tuple2<",
+        "impl wasm_shm::flat::Flat for V {",
+    ] {
+        assert!(src.contains(expected), "`{expected}` not found in {src}");
+    }
+}
+
 #[test]
 fn functions_without_lists_are_unchanged() {
     let src = function("func(n: u32, r: borrow<r>) -> option<u32>").unwrap();
@@ -103,8 +128,11 @@ fn unsupported() {
             "func() -> stream<string>",
             "`stream` inside of shared memory",
         ),
-        ("func(l: list<tuple<u8, u8>>)", "`tuple` has no flat"),
-        ("func(l: list<e>)", "`enum` has no flat"),
+        (
+            "func(l: list<list<u8, 4>>)",
+            "`fixed-length list` has no flat",
+        ),
+        ("func(m: map<u8, u8>)", "`map` has no flat"),
     ] {
         let error = function(signature).unwrap_err();
         assert!(error.contains(expected), "{signature}: {error}");

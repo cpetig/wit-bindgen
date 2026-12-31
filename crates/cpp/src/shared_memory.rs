@@ -16,6 +16,14 @@ use wit_bindgen_core::{
     wit_parser::*,
 };
 
+/// Formats before writing: `Source` removes spaces at the start of each piece with several lines
+macro_rules! lines {
+    ($src:expr, $($arg:tt)*) => {{
+        $src.push_str(&format!($($arg)*));
+        $src.push_str("\n");
+    }};
+}
+
 impl Cpp {
     pub(crate) fn typed_function(
         &self,
@@ -67,7 +75,15 @@ impl Cpp {
                     let (ok, err) = (optional(&r.ok), optional(&r.err));
                     format!("wit::flat::Result<{ok}, {err}>")
                 }
-                TypeDefKind::Record(_) => {
+                TypeDefKind::Tuple(t) => {
+                    let types: Vec<_> =
+                        t.types.iter().map(|ty| self.flat_type(state, ty)).collect();
+                    format!("wit::flat::Tuple<{}>", types.join(", "))
+                }
+                TypeDefKind::Record(_)
+                | TypeDefKind::Variant(_)
+                | TypeDefKind::Enum(_)
+                | TypeDefKind::Flags(_) => {
                     let name = state.resolve.types[*id].name.as_ref().unwrap();
                     format!(
                         "::{}::{}",
@@ -83,7 +99,7 @@ impl Cpp {
     fn record_namespace(&self, state: &SharedMemory, id: TypeId) -> Vec<String> {
         let prefix = self.opts.internal_prefix.iter().cloned();
         prefix
-            .chain(["flat_types".to_string(), state.record_module(id)])
+            .chain(["flat_types".to_string(), state.module(id)])
             .collect()
     }
 
@@ -118,31 +134,181 @@ impl Cpp {
                 );
             }
         }
-        for id in state.records.iter() {
-            self.flat_record(&state, *id);
+        for id in state.named.iter() {
+            self.flat_named(&state, *id);
         }
         self.h_src.change_namespace(&[]);
         self.shared_memory = Some(state);
     }
 
-    fn flat_record(&mut self, state: &SharedMemory, id: TypeId) {
-        let TypeDef {
-            name: Some(name),
-            kind: TypeDefKind::Record(record),
-            docs,
-            ..
-        } = &state.resolve.types[id]
-        else {
-            unreachable!()
-        };
+    fn flat_named(&mut self, state: &SharedMemory, id: TypeId) {
+        let ty = &state.resolve.types[id];
         let namespace = self.record_namespace(state, id);
         self.h_src.change_namespace(&namespace);
-        let name = name.to_upper_camel_case();
+        let name = ty.name.as_ref().unwrap().to_upper_camel_case();
+        CppInterfaceGenerator::docs(&mut self.h_src.src, &ty.docs);
+        match &ty.kind {
+            TypeDefKind::Record(record) => self.flat_record(state, id, &name, record),
+            TypeDefKind::Variant(variant) => self.flat_variant(state, id, &name, variant),
+            TypeDefKind::Enum(e) => {
+                let cases: Vec<_> = e.cases.iter().map(|c| (&c.name, &c.docs)).collect();
+                self.flat_cases(&name, tag_type(state, id), &cases);
+                lines!(
+                    self.h_src.src,
+                    "constexpr bool FlatValid({name} value) {{
+                        return static_cast<uint32_t>(value) < {};
+                    }}
+                    constexpr auto FlatSchema({name}) {{ {} }}",
+                    cases.len(),
+                    schema(state, id)
+                );
+            }
+            TypeDefKind::Flags(flags) => {
+                let raw = tag_type(state, id);
+                lines!(self.h_src.src, "enum class {name} : {raw} {{\nk_None = 0,");
+                for (i, flag) in flags.flags.iter().enumerate() {
+                    CppInterfaceGenerator::docs(&mut self.h_src.src, &flag.docs);
+                    lines!(
+                        self.h_src.src,
+                        "k{} = 1u << {i},",
+                        to_c_ident(&flag.name).to_pascal_case()
+                    );
+                }
+                let all = (1u64 << flags.flags.len()) - 1;
+                lines!(
+                    self.h_src.src,
+                    "}};
+                    constexpr {name} operator|({name} a, {name} b) {{
+                        return static_cast<{name}>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+                    }}
+                    constexpr {name} operator&({name} a, {name} b) {{
+                        return static_cast<{name}>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+                    }}
+                    constexpr bool FlatValid({name} value) {{
+                        return (static_cast<uint32_t>(value) & ~{all:#x}u) == 0;
+                    }}
+                    constexpr auto FlatSchema({name}) {{ {} }}",
+                    schema(state, id)
+                );
+            }
+            _ => unreachable!("not a named type"),
+        }
+        let (size, align) = state.size_align(&Type::Id(id));
+        lines!(
+            self.h_src.src,
+            "static_assert(sizeof({name}) == {size} && alignof({name}) == {align}, \"layout of the canonical ABI\");"
+        );
+    }
+
+    fn flat_cases(&mut self, name: &str, raw: &str, cases: &[(&String, &Docs)]) {
+        lines!(self.h_src.src, "enum class {name} : {raw} {{");
+        for (case, docs) in cases {
+            CppInterfaceGenerator::docs(&mut self.h_src.src, docs);
+            lines!(self.h_src.src, "k{},", to_c_ident(case).to_pascal_case());
+        }
+        lines!(self.h_src.src, "}};");
+    }
+
+    fn flat_variant(&mut self, state: &SharedMemory, id: TypeId, name: &str, variant: &Variant) {
+        lines!(self.h_src.src, "struct {name} {{");
+        let cases: Vec<_> = (variant.cases.iter()).map(|c| (&c.name, &c.docs)).collect();
+        self.flat_cases("Case", tag_type(state, id), &cases);
+        // index, enumerator, suffix of the functions, type
+        let cases: Vec<(usize, String, String, Option<String>)> =
+            (variant.cases.iter().enumerate())
+                .map(|(i, c)| {
+                    (
+                        i,
+                        format!("Case::k{}", to_c_ident(&c.name).to_pascal_case()),
+                        c.name.to_snake_case(),
+                        c.ty.as_ref().map(|ty| self.flat_type(state, ty)),
+                    )
+                })
+                .collect();
+        let src = &mut self.h_src.src;
+        lines!(
+            src,
+            "struct Storage {{
+            Case tag;"
+        );
+        if cases.iter().any(|c| c.3.is_some()) {
+            lines!(src, "union {{");
+            for (i, _, _, ty) in cases.iter() {
+                if let Some(ty) = ty {
+                    lines!(src, "{ty} case{i};");
+                }
+            }
+            lines!(src, "}};");
+        }
+        lines!(
+            src,
+            "}};
+            {name}() = default;
+            // lists are located relative to this object
+            {name}(const {name} &) = delete;
+            {name} &operator=(const {name} &) = delete;
+
+            Case which() const {{ return storage_.tag; }}
+            // `get_*` returns `nullptr` for a different case, `emplace_*` selects the case and
+            // returns the zero initialized value to fill in"
+        );
+        for (i, case, suffix, ty) in cases.iter() {
+            match ty {
+                Some(ty) => lines!(
+                    src,
+                    "const {ty} *get_{suffix}() const {{
+                        return storage_.tag == {case} ? &storage_.case{i} : nullptr;
+                    }}
+                    {ty} &emplace_{suffix}() {{
+                        std::memset(static_cast<void *>(&storage_), 0, sizeof(storage_));
+                        storage_.tag = {case};
+                        return storage_.case{i};
+                    }}"
+                ),
+                None => lines!(
+                    src,
+                    "void emplace_{suffix}() {{
+                        std::memset(static_cast<void *>(&storage_), 0, sizeof(storage_));
+                        storage_.tag = {case};
+                    }}"
+                ),
+            }
+        }
+        lines!(
+            src,
+            "static constexpr bool kAlwaysValid = false;
+            static bool Check([[maybe_unused]] wit::flat::Checker &checker, const uint8_t *start) {{
+            Case tag;
+            std::memcpy(&tag, start, sizeof(tag));
+            switch (tag) {{"
+        );
+        for (i, case, _, ty) in cases.iter() {
+            match ty {
+                Some(ty) => lines!(
+                    src,
+                    "case {case}: return checker.Check<{ty}>(start + offsetof(Storage, case{i}));"
+                ),
+                None => lines!(src, "case {case}: return true;"),
+            }
+        }
+        lines!(
+            src,
+            "}}
+            return false;
+            }}
+            static constexpr auto Schema() {{ {} }}
+            private:
+            Storage storage_;
+            }};",
+            schema(state, id)
+        );
+    }
+
+    fn flat_record(&mut self, state: &SharedMemory, id: TypeId, name: &str, record: &Record) {
         let fields: Vec<(String, String)> = (record.fields.iter())
             .map(|f| (to_c_ident(&f.name), self.flat_type(state, &f.ty)))
             .collect();
 
-        CppInterfaceGenerator::docs(&mut self.h_src.src, docs);
         uwriteln!(self.h_src.src, "struct {name} {{");
         for ((field, ty), Field { docs, .. }) in fields.iter().zip(record.fields.iter()) {
             CppInterfaceGenerator::docs(&mut self.h_src.src, docs);
@@ -157,15 +323,29 @@ impl Cpp {
             static bool Check(wit::flat::Checker &checker, const uint8_t *start) {{
             return {};
             }}
+            static constexpr auto Schema() {{ {} }}
             }};",
             all(&|(_, ty)| format!("wit::flat::always_valid<{ty}>")),
             all(&|(field, ty)| format!("checker.Check<{ty}>(start + offsetof({name}, {field}))")),
+            schema(state, id),
         );
-        let (size, align) = state.size_align(&Type::Id(id));
-        uwriteln!(
-            self.h_src.src,
-            "static_assert(sizeof({name}) == {size} && alignof({name}) == {align}, \"layout of the canonical ABI\");"
-        );
+    }
+}
+
+/// Body of a function returning the description for the host
+fn schema(state: &SharedMemory, id: TypeId) -> String {
+    let bytes: Vec<_> = (state.schema(&Type::Id(id)).iter())
+        .map(|b| format!("{b:#x}"))
+        .collect();
+    format!("return wit::flat::detail::bytes({});", bytes.join(", "))
+}
+
+/// C++ type of the number identifying a case, or containing the flags
+fn tag_type(state: &SharedMemory, id: TypeId) -> &'static str {
+    match state.tag_size(id) {
+        1 => "uint8_t",
+        2 => "uint16_t",
+        _ => "uint32_t",
     }
 }
 

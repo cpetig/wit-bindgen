@@ -3,16 +3,22 @@
 //
 // This runs natively, without the functions of the host.
 #include "w_cpp.h"
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <random>
 #include <vector>
 
 extern "C" bool c_check(const uint8_t *start, size_t size);
+extern "C" const uint8_t *c_schema(size_t *size);
 
 using namespace wit::flat;
 using flat_types::a_b_i_1_0_0::Item;
 using flat_types::a_b_i_1_0_0::Plain;
+using flat_types::a_b_i_1_0_0::E;
+using flat_types::a_b_i_1_0_0::F12;
+using flat_types::a_b_i_1_0_0::OnlyNames;
+using flat_types::a_b_i_1_0_0::Shape;
 using Root = List<Item>;
 
 static size_t sum = 0;
@@ -55,6 +61,32 @@ static void visit(const Root &root) {
         sum += n;
     if (item.value)
       visit(item.value.value());
+    // the checker guarantees that these are known values
+    if (item.kind > E::kSelf || static_cast<unsigned>(item.allowed) >= 1u << 12)
+      std::abort();
+    for (const Shape &shape : item.shapes) {
+      if (auto *circle = shape.get_circle())
+        sum += *circle > 1;
+      if (auto *label = shape.get_label())
+        visit(*label);
+      if (auto *points = shape.get_points()) {
+        for (const auto &[x, y, z] : *points)
+          sum += static_cast<size_t>(x + y) + static_cast<size_t>(z);
+      }
+      if (auto *kind = shape.get_kind(); kind != nullptr && *kind > E::kSelf)
+        std::abort();
+      if (auto *nested = shape.get_nested())
+        sum += nested->b;
+      if (shape.which() > Shape::Case::kNested)
+        std::abort();
+    }
+    const auto &[text, kind, list, number] = item.pair;
+    visit(text);
+    for (F12 f : list)
+      sum += static_cast<size_t>(f);
+    sum += static_cast<size_t>(kind) + number;
+    if (item.name_only && item.name_only->which() > OnlyNames::Case::kB)
+      std::abort();
   }
 }
 
@@ -90,6 +122,23 @@ static bool fill(Writer &w, Root &root) {
       item.done.emplace_error();
     w.Copy(item.failed.emplace_error(), std::vector<uint16_t>{1, 2, 3});
     w.Set(item.value.emplace(), "value");
+    item.kind = E::kSelf;
+    item.allowed = F12::kF0 | F12::kF11;
+    Shape *shapes = w.Allocate(item.shapes, 6);
+    if (shapes == nullptr)
+      return false;
+    shapes[1].emplace_circle() = 1.5;
+    w.Set(shapes[2].emplace_label(), "label");
+    if (auto *points = w.Allocate(shapes[3].emplace_points(), 2))
+      points[1].Get<2>() = -5;
+    shapes[4].emplace_kind() = E::kY;
+    shapes[5].emplace_nested().b = 7;
+    w.Set(item.pair.Get<0>(), "pair");
+    item.pair.Get<1>() = E::kY;
+    if (F12 *f = w.Allocate(item.pair.Get<2>(), 3))
+      f[2] = F12::kF11;
+    item.pair.Get<3>() = 9;
+    item.name_only.emplace().emplace_b();
   }
   return true;
 }
@@ -113,6 +162,14 @@ int main() {
   CHECK(cpp_check(buffer, size) && c_check(buffer, size));
   CHECK(root->size() == 3 && (*root)[2].string.view() == "Grüße €𝄞");
   CHECK((*root)[1].nested[1][1].view() == "bc" && !(*root)[1].done);
+  // the host compares the descriptions
+  size_t schema_size;
+  const uint8_t *c_bytes = c_schema(&schema_size);
+  CHECK(std::ranges::equal(schema<Root>, std::span(c_bytes, schema_size)));
+  const Shape *shapes = (*root)[0].shapes.data();
+  CHECK(shapes[0].which() == Shape::Case::kEmpty && shapes[1].get_label() == nullptr);
+  CHECK(shapes[2].get_label()->view() == "label");
+  CHECK((*shapes[3].get_points())[1].Get<2>() == -5 && *shapes[4].get_kind() == E::kY);
   visit(*root);
 
   // every smaller buffer is an error, and nothing gets written behind it

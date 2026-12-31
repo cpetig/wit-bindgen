@@ -18,6 +18,7 @@ interface borrow-thing {
 interface autodrop-borrow-thing {
     use test.{thing};
     do-borrow: func(handle: borrow<thing>);
+    do-borrow-async: async func(handle: borrow<thing>, more: list<borrow<thing>>) -> u32;
 }
 
 world exporter {
@@ -37,5 +38,5 @@ world runner {
   import autodrop-borrow-thing;
   import borrow-thing;
 
-  export run: func();
+  export run: async func();
 }

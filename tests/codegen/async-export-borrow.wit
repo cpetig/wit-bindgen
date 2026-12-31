@@ -1,0 +1,24 @@
+//@ async = true
+
+// Borrows of an imported resource as arguments of exported async functions
+package a:b;
+
+interface t {
+    resource r;
+}
+
+interface i {
+    use t.{r};
+    record pair {
+        x: borrow<r>,
+        y: borrow<r>,
+    }
+    one: async func(x: borrow<r>, y: borrow<r>) -> string;
+    aggregates: async func(x: option<borrow<r>>, y: pair);
+    sync: func(x: borrow<r>);
+}
+
+world w {
+    import t;
+    export i;
+}

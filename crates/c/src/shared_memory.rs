@@ -100,6 +100,8 @@ struct Types<'a> {
     state: &'a SharedMemory,
     names: Names,
     autodrop: bool,
+    /// see [`C::needs_drop_borrow`]
+    drop_borrow: bool,
     defined: IndexSet<String>,
     header: String,
     source: String,
@@ -458,11 +460,15 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
   ret->val.other.__handle = block.__handle;",
             ),
         ];
-        if !self.autodrop {
+        if self.drop_borrow {
             functions.insert(
                 2,
                 (
-                    "// Required for each argument of an exported function\n",
+                    if self.autodrop {
+                        "// Required for each argument of an exported async function\n"
+                    } else {
+                        "// Required for each argument of an exported function\n"
+                    },
                     "void $T_drop_borrow($T_borrow_t block)",
                     "$x_memory_block_drop_borrow(($x_borrow_memory_block_t) { block.__handle });",
                 ),
@@ -673,6 +679,7 @@ impl C {
         let mut types = Types {
             state,
             autodrop: self.opts.autodrop_borrows == Enabled::Yes,
+            drop_borrow: self.needs_drop_borrow(),
             defined: Default::default(),
             header: names.expand(HEADER),
             source: names.expand(&host_functions(!self.opts.no_sig_flattening)),

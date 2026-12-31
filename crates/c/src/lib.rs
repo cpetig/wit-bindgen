@@ -47,6 +47,9 @@ struct C {
     // state of the `shared_memory` option, its error is reported by `preprocess`
     shared_memory: Option<wit_bindgen_core::shared_memory::SharedMemory>,
     shared_memory_error: Option<anyhow::Error>,
+
+    /// Is there an async export with a borrow? This isn't dropped automatically.
+    async_export_borrows: bool,
 }
 
 #[derive(Default)]
@@ -116,6 +119,9 @@ pub struct Opts {
     pub type_section_suffix: Option<String>,
 
     /// Configure the autodropping of borrows in exported functions.
+    ///
+    /// Async functions can use a borrow until they return their result, so they always have to drop
+    /// it themselves before that (`*_drop_borrow`).
     #[cfg_attr(
         feature = "clap",
         arg(
@@ -213,6 +219,43 @@ enum Scalar {
     Type(Type),
 }
 
+impl C {
+    fn has_async_export_borrows(&mut self, resolve: &Resolve, world: WorldId) -> bool {
+        let mut result = false;
+        for (key, item) in resolve.worlds[world].exports.iter() {
+            let (interface, funcs): (_, Vec<&Function>) = match item {
+                WorldItem::Function(func) => (None, vec![func]),
+                WorldItem::Interface { id, .. } => (
+                    Some(key),
+                    resolve.interfaces[*id].functions.values().collect(),
+                ),
+                WorldItem::Type { .. } => continue,
+            };
+            for func in funcs {
+                if !self.opts.async_.is_async(resolve, interface, func, false) {
+                    continue;
+                }
+                let mut live = LiveTypes::default();
+                for param in func.params.iter() {
+                    live.add_type(resolve, &param.ty);
+                }
+                result |= live.iter().any(|id| {
+                    matches!(
+                        resolve.types[id].kind,
+                        TypeDefKind::Handle(Handle::Borrow(_))
+                    )
+                });
+            }
+        }
+        result
+    }
+
+    /// Does the user have to drop (some) borrows?
+    pub(crate) fn needs_drop_borrow(&self) -> bool {
+        self.opts.autodrop_borrows != Enabled::Yes || self.async_export_borrows
+    }
+}
+
 impl WorldGenerator for C {
     fn apply_resolve_options(&mut self, resolve: &mut Resolve, world: &mut WorldId) {
         let shared_memory = if self.opts.shared_memory.is_empty() {
@@ -242,6 +285,7 @@ impl WorldGenerator for C {
         if self.opts.symmetric {
             self.sizes = SizeAlign::new_symmetric();
         }
+        self.async_export_borrows = self.has_async_export_borrows(resolve, world);
         self.sizes.fill(resolve, world)?;
         self.world_id = Some(world);
 
@@ -1680,8 +1724,8 @@ void {ns}_{snake}_drop_own({own} handle) {{
                 "\ntypedef struct {borrow} {{\n{handle_ty} __handle;\n}} {borrow};\n"
             ));
 
-            // Explicit borrow dropping is not required if autodrop is enabled.
-            if !self.autodrop_enabled() {
+            // Explicit borrow dropping is not required if autodrop is enabled, except for async exports.
+            if self.r#gen.needs_drop_borrow() {
                 // As we have two different types for owned vs borrowed resources,
                 // but owns and borrows are dropped using the same intrinsic we
                 // also generate a version of the drop function for borrows that we
@@ -2812,6 +2856,7 @@ impl InterfaceGenerator<'_> {
 
         let adapter_start = self.src.c_adapters.len();
         let mut f = FunctionBindgen::new(self, h_sig, &import_name);
+        f.async_export = async_;
         // An async function implemented synchronously (`--sync`) still has the
         // symbol of an async function, so it must return the (absent) event
         // subscription the caller waits for.
@@ -3691,6 +3736,10 @@ struct FunctionBindgen<'a, 'b> {
     /// was delayed by backpressure, to be emitted before the export.
     queued_call: String,
 
+    /// The function still uses its arguments after the export returned to the host, so it has to
+    /// drop borrows by itself.
+    async_export: bool,
+
     /// Borrows observed during lifting an export, that will need to be dropped when the guest
     /// function exits.
     borrows: Vec<DroppableBorrow>,
@@ -3773,6 +3822,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             borrows: Vec::new(),
             deferred_task_return: DeferredTaskReturn::None,
             async_export_retptr: None,
+            async_export: false,
             queued_call: String::new(),
         }
     }
@@ -3970,6 +4020,7 @@ static void __{symbol}_cancel_queued(void *data) {{
 
     fn assert_no_droppable_borrows(&self, context: &str, ty: &Type) {
         if !self.r#gen.in_import
+            && !self.async_export
             && self.r#gen.autodrop_enabled()
             && self.r#gen.contains_droppable_borrow(ty)
         {
@@ -4166,6 +4217,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     if let Handle::Borrow(id) = handle {
                         if !self.r#gen.in_import
                             && self.r#gen.autodrop_enabled()
+                            && !self.async_export
                             && !self.symmetric()
                         {
                             // Here we've received a borrow of an imported resource, which is the

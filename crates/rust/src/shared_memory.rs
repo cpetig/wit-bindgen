@@ -64,6 +64,9 @@ fn flat_type(shm: &SharedMemory, ty: &Type, flat: &str, root: &str) -> String {
             TypeDefKind::List(ty) => {
                 format!("{flat}::Vec<{}, u32>", flat_type(shm, ty, flat, root))
             }
+            TypeDefKind::FixedLengthList(ty, count) => {
+                format!("[{}; {count}]", flat_type(shm, ty, flat, root))
+            }
             TypeDefKind::Option(ty) => {
                 format!("{flat}::Option<{}>", flat_type(shm, ty, flat, root))
             }

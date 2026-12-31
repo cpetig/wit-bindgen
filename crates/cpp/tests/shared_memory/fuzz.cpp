@@ -85,6 +85,16 @@ static void visit(const Root &root) {
     for (F12 f : list)
       sum += static_cast<size_t>(f);
     sum += static_cast<size_t>(kind) + number;
+    for (const auto &[id, name] : item.names) {
+      sum += id;
+      visit(name);
+    }
+    for (const String &label : item.labels)
+      visit(label);
+    for (const auto &row : item.matrix)
+      for (bool b : row)
+        sum += b;
+    sum += item.raw[199];
     if (item.name_only && item.name_only->which() > OnlyNames::Case::kB)
       std::abort();
   }
@@ -139,6 +149,14 @@ static bool fill(Writer &w, Root &root) {
       f[2] = F12::kF11;
     item.pair.Get<3>() = 9;
     item.name_only.emplace().emplace_b();
+    auto *names = w.Allocate(item.names, 2);
+    if (names == nullptr)
+      return false;
+    names[1].Get<0>() = 7;
+    w.Set(names[1].Get<1>(), "seven");
+    w.Set(item.labels[1], "label");
+    item.matrix[1][2] = true;
+    item.raw[199] = 1;
   }
   return true;
 }

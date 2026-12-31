@@ -68,6 +68,9 @@ impl Cpp {
             Type::Id(id) => match &state.resolve.types[*id].kind {
                 TypeDefKind::Type(ty) => self.flat_type(state, ty),
                 TypeDefKind::List(ty) => format!("wit::flat::List<{}>", self.flat_type(state, ty)),
+                TypeDefKind::FixedLengthList(ty, count) => {
+                    format!("wit::flat::Array<{}, {count}>", self.flat_type(state, ty))
+                }
                 TypeDefKind::Option(ty) => {
                     format!("wit::flat::Option<{}>", self.flat_type(state, ty))
                 }

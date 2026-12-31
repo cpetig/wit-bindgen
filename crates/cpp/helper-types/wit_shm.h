@@ -91,6 +91,15 @@ constexpr auto bytes(std::convertible_to<int> auto... values) {
   return std::array<uint8_t, sizeof...(values)>{static_cast<uint8_t>(values)...};
 }
 
+/// LEB128
+template <size_t N> constexpr auto number() {
+  if constexpr (N < 0x80) {
+    return bytes(static_cast<int>(N));
+  } else {
+    return concat(bytes(static_cast<int>(N & 0x7f) | 0x80), number<(N >> 7)>());
+  }
+}
+
 /// Description of a type for the host, see `SharedMemory::schema` of wit-bindgen
 template <class T> constexpr auto schema() {
   if constexpr (std::is_same_v<T, bool>) {
@@ -244,6 +253,42 @@ public:
     return true;
   }
   static constexpr auto Schema() { return detail::concat(detail::bytes(0x70), detail::schema<T>()); }
+};
+
+/// `list<T, N>`: a fixed length, the elements are stored in place
+template <class T, size_t N> class Array {
+  static_assert(N > 0);
+  T items_[N];
+
+public:
+  static constexpr bool kAlwaysValid = always_valid<T>;
+  Array() = default;
+  // lists are located relative to this object
+  Array(const Array &) = delete;
+  Array &operator=(const Array &) = delete;
+
+  static constexpr size_t size() { return N; }
+  const T *data() const { return items_; }
+  T *data() { return items_; }
+  const T *begin() const { return items_; }
+  const T *end() const { return items_ + N; }
+  T *begin() { return items_; }
+  T *end() { return items_ + N; }
+  const T &operator[](size_t index) const { return items_[index]; }
+  T &operator[](size_t index) { return items_[index]; }
+  std::span<const T, N> span() const { return std::span<const T, N>(items_); }
+  std::span<T, N> span() { return std::span<T, N>(items_); }
+
+  static bool Check(Checker &c, const uint8_t *p) {
+    for (size_t i = 0; i < N; ++i) {
+      if (!c.Check<T>(p + i * sizeof(T)))
+        return false;
+    }
+    return true;
+  }
+  static constexpr auto Schema() {
+    return detail::concat(detail::bytes(0x67), detail::schema<T>(), detail::number<N>());
+  }
 };
 
 /// `option<T>`, without a value unless you call `emplace`

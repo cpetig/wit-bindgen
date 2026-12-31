@@ -42,6 +42,17 @@ static bool $w_shm_check_list($w_shm_checker_t *checker, const uint8_t *p, size_
   return true;
 }
 
+// `list` with a fixed length
+__attribute__((unused))
+static bool $w_shm_check_array($w_shm_checker_t *checker, const uint8_t *p, uint32_t len, size_t size, $w_shm_check_t check) {
+  for (uint32_t i = 0; i < len; ++i) {
+    if (!check(checker, p + i * size)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Well-formed UTF-8: no overlong encodings, surrogates or values above 0x10ffff
 static bool $w_shm_valid_utf8(const uint8_t *p, size_t len) {
   const uint8_t *end = p + len;

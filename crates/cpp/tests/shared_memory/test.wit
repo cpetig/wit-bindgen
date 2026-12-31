@@ -32,6 +32,10 @@ interface i {
         shapes: list<shape>,
         pair: tuple<string, e, list<f12>, u64>,
         name-only: option<only-names>,
+        names: map<u32, string>,
+        labels: list<string, 2>,
+        matrix: list<list<bool, 3>, 2>,
+        raw: list<u8, 200>,
     }
 
     f: func(l: list<item>, n: u32) -> result<list<string>, string>;

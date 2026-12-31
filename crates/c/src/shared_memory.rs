@@ -139,6 +139,26 @@ impl Types<'_> {
                     self.define_list(&prefix, element);
                 }
             }
+            TypeDefKind::FixedLengthList(element, count) => {
+                self.define(element);
+                if self.defined.insert(prefix.clone()) {
+                    let c_type = self.c_type(element);
+                    let _ = write!(
+                        self.header,
+                        "
+typedef struct {prefix}_t {{
+  {c_type} items[{count}];
+}} {prefix}_t;
+"
+                    );
+                    let condition = format!(
+                        "{}_shm_check_array(checker, p, {count}, sizeof({c_type}), {})",
+                        self.names.world,
+                        self.check(element)
+                    );
+                    self.define_check(ty, &prefix, &condition);
+                }
+            }
             TypeDefKind::Option(payload) => {
                 self.define(payload);
                 if self.defined.insert(prefix.clone()) {
@@ -537,6 +557,7 @@ fn name(state: &SharedMemory, ty: &Type) -> String {
         Type::Id(id) => match &state.resolve.types[*id].kind {
             TypeDefKind::Type(ty) => name(state, ty),
             TypeDefKind::List(ty) => format!("list_{}", name(state, ty)),
+            TypeDefKind::FixedLengthList(ty, count) => format!("array{count}_{}", name(state, ty)),
             TypeDefKind::Option(ty) => format!("option_{}", name(state, ty)),
             TypeDefKind::Result(r) => {
                 format!("result_{}_{}", optional(&r.ok), optional(&r.err))

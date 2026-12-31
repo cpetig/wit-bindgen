@@ -49,6 +49,8 @@ const BLOCK: &str = "memory-block";
 const RETURNED: &str = "returned";
 /// The crate `flat` has a separate type for each size
 const MAX_TUPLE: usize = 16;
+/// These are part of the size of a type, so this keeps the size of usual ones below 4 GiB
+const MAX_FIXED: u32 = 1 << 20;
 
 /// Original types of a function which uses shared memory
 #[derive(Clone)]
@@ -115,7 +117,7 @@ pub fn apply(
 
     let mut state = SharedMemory {
         funcs: HashMap::new(),
-        resolve: resolve.clone(),
+        resolve: replace_maps(resolve.clone()),
         named: IndexSet::new(),
     };
     let mut used = HashSet::new();
@@ -212,6 +214,23 @@ pub fn apply(
         }
     }
     Ok(Some(state))
+}
+
+/// The canonical ABI defines `map<K, V>` as a `list<tuple<K, V>>`, so there is no need for an own
+/// layout. This only affects the types of the contents, `map` in other functions doesn't change.
+fn replace_maps(mut resolve: Resolve) -> Resolve {
+    let maps: Vec<_> = (resolve.types.iter())
+        .filter_map(|(id, ty)| match ty.kind {
+            TypeDefKind::Map(key, value) => Some((id, vec![key, value])),
+            _ => None,
+        })
+        .collect();
+    for (id, types) in maps {
+        let entry = anonymous(TypeDefKind::Tuple(Tuple { types }));
+        let entry = resolve.types.alloc(entry);
+        resolve.types[id].kind = TypeDefKind::List(Type::Id(entry));
+    }
+    resolve
 }
 
 /// The equivalent of `use test:shm/exchange.{name}`
@@ -333,6 +352,12 @@ fn check_supported(resolve: &Resolve, ty: &Type) -> Result<()> {
         TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => {
             check_supported(resolve, ty)
         }
+        TypeDefKind::FixedLengthList(ty, count) => {
+            if *count > MAX_FIXED {
+                bail!("lists with a fixed length of more than {MAX_FIXED} are not implemented");
+            }
+            check_supported(resolve, ty)
+        }
         TypeDefKind::Result(r) => [&r.ok, &r.err]
             .into_iter()
             .flatten()
@@ -385,9 +410,10 @@ fn collect_named(resolve: &Resolve, ty: &Type, named: &mut IndexSet<TypeId>) {
         return;
     }
     match &resolve.types[*id].kind {
-        TypeDefKind::Type(ty) | TypeDefKind::List(ty) | TypeDefKind::Option(ty) => {
-            collect_named(resolve, ty, named)
-        }
+        TypeDefKind::Type(ty)
+        | TypeDefKind::List(ty)
+        | TypeDefKind::Option(ty)
+        | TypeDefKind::FixedLengthList(ty, _) => collect_named(resolve, ty, named),
         TypeDefKind::Result(r) => [&r.ok, &r.err]
             .into_iter()
             .flatten()
@@ -564,6 +590,10 @@ impl SharedMemory {
         match &self.resolve.types[id].kind {
             TypeDefKind::Type(ty) => self.size_align(ty),
             TypeDefKind::List(_) => (8, 4),
+            TypeDefKind::FixedLengthList(ty, count) => {
+                let (size, align) = self.size_align(ty);
+                (size.saturating_mul(*count), align)
+            }
             TypeDefKind::Option(ty) => variant(1, &[Some(*ty)]),
             TypeDefKind::Result(r) => variant(1, &[r.ok, r.err]),
             TypeDefKind::Record(r) => sequence(&mut r.fields.iter().map(|f| &f.ty)),
@@ -626,6 +656,11 @@ impl SharedMemory {
                 out.push(0x70);
                 self.write_schema(ty, out);
             }
+            TypeDefKind::FixedLengthList(ty, count) => {
+                out.push(0x67);
+                self.write_schema(ty, out);
+                number(out, *count as usize);
+            }
             TypeDefKind::Option(ty) => {
                 out.push(0x6b);
                 self.write_schema(ty, out);
@@ -687,7 +722,9 @@ impl SharedMemory {
         match ty {
             Type::Bool | Type::Char | Type::String | Type::ErrorContext => false,
             Type::Id(id) => match &self.resolve.types[*id].kind {
-                TypeDefKind::Type(ty) => self.always_valid(ty),
+                TypeDefKind::Type(ty) | TypeDefKind::FixedLengthList(ty, _) => {
+                    self.always_valid(ty)
+                }
                 TypeDefKind::Record(r) => r.fields.iter().all(|f| self.always_valid(&f.ty)),
                 TypeDefKind::Tuple(t) => t.types.iter().all(|ty| self.always_valid(ty)),
                 _ => false,

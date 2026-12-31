@@ -197,6 +197,7 @@ fn compile_for_wasm() {
     compile_wit_for_wasm(WIT, "");
     compile_wit_for_wasm(STREAMS, "_streams");
     compile_wit_for_wasm(TOPICS, "_topics");
+    compile_wit_for_wasm(ROOT, "_root");
 }
 
 fn compile_wit_for_wasm(wit: &str, suffix: &str) {
@@ -247,6 +248,9 @@ fn compile_symmetric() {
     compile_wit_symmetric(WIT, "");
     compile_wit_symmetric(STREAMS, "_streams");
     compile_wit_symmetric(TOPICS, "_topics");
+    // the symbols of import and export would be the same
+    let root = ROOT.replace("export both:", "export second:");
+    compile_wit_symmetric(&root, "_root");
 }
 
 fn compile_wit_symmetric(wit: &str, suffix: &str) {
@@ -354,6 +358,53 @@ fn damaged_blocks() {
 const STREAMS: &str = "package a:b@1.0.0;
     interface i { f: func(s: stream<string>) -> stream<list<u8>>; }
     world w { import i; export i; }";
+
+/// Constructors, and functions directly inside of the world
+const ROOT: &str = "package a:b@1.0.0;
+    interface i {
+        resource r { constructor(name: string, n: u32); get: func() -> string; }
+        resource s { constructor(l: list<string>) -> result<s, u32>; }
+    }
+    world w {
+        record item { name: string }
+        import i;
+        import both: func(s: string) -> u32;
+        import waiting: async func(l: list<item>) -> string;
+        export i;
+        export both: func(s: list<item>, n: u32) -> list<item>;
+        export plain: func(n: u32) -> u32;
+    }";
+
+#[test]
+fn constructors_and_world_functions() {
+    let files = generate(cpp("all"), SHM, ROOT).unwrap();
+    let class = header(&files, "exports-a-b-i-R.h");
+    let name = "::test::shm::exchange::Input<wit::flat::String> name, uint32_t n)";
+    assert_contains(&class, &[&format!("R({name};"), &format!("New({name}{{")]);
+    let src = header(&files, "w_cpp.h");
+    let shm = "::test::shm::exchange";
+    assert_contains(
+        &src,
+        &[
+            &format!("R(const {shm}::Block<wit::flat::String> & name, uint32_t n);"),
+            &format!("uint32_t Both(const {shm}::Block<wit::flat::String> & s);"),
+            &format!("Both({shm}::Input<wit::flat::List<::flat_types::w::Item>> s, uint32_t n, "),
+        ],
+    );
+    let src = header(
+        &generate(c_opts("$root").build(), SHM, ROOT).unwrap(),
+        "w.h",
+    );
+    assert_contains(
+        &src,
+        &[
+            "uint32_t w_both(w_flat_string_borrow_t s);",
+            "void exports_w_both(w_flat_list_w_item_borrow_t s, uint32_t n, ",
+            // not selected
+            "a_b_i_constructor_r(w_string_t *name, uint32_t n);",
+        ],
+    );
+}
 
 #[test]
 fn streams() {

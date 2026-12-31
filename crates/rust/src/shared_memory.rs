@@ -5,7 +5,10 @@
 //! (`wasm_shm`).
 
 use crate::interface::InterfaceGenerator;
-use crate::{FnSig, RustWasm, WithOption, to_rust_ident};
+use crate::{
+    ConstructorReturnType, FnSig, RustWasm, WithOption, classify_constructor_return_type,
+    to_rust_ident,
+};
 use anyhow::Result;
 use heck::*;
 use std::fmt::Write as _;
@@ -438,6 +441,13 @@ fn record(shm: &SharedMemory, src: &mut Source, id: TypeId, record: &Record, fla
         fields.len()
     );
 }
+fn method_name(func: &Function) -> String {
+    match func.kind {
+        FunctionKind::Constructor(_) => "new".to_string(),
+        _ => to_rust_ident(func.item_name()),
+    }
+}
+
 /// Name of the function between the canonical ABI and the typed one
 pub(crate) fn wire_name(func: &Function) -> String {
     format!(
@@ -458,10 +468,12 @@ impl RustWasm {
         &self,
         resolve: &Resolve,
         interface: Option<&WorldKey>,
+        import: bool,
         func: &Function,
     ) -> Option<TypedFunction> {
         let state = self.shared_memory.as_ref()?;
-        state.function(resolve, interface, func).cloned()
+        let typed = state.function(resolve, interface, import, func);
+        typed.cloned()
     }
 
     pub(crate) fn finish_shared_memory(&mut self) {
@@ -487,6 +499,21 @@ impl<'a> InterfaceGenerator<'a> {
         std::mem::replace(&mut self.src, prev).to_string()
     }
 
+    /// The result if it doesn't use shared memory, `this` is the type of a constructed resource
+    fn print_plain_result(&mut self, func: &Function, this: &str) {
+        let FunctionKind::Constructor(id) = &func.kind else {
+            return self.print_result_type(&func.result);
+        };
+        match classify_constructor_return_type(self.resolve, *id, &func.result) {
+            ConstructorReturnType::Self_ => self.src.push_str(this),
+            ConstructorReturnType::Result { err } => {
+                uwrite!(self.src, "::core::result::Result<{this}, ");
+                self.print_result_type(&err);
+                self.src.push_str(">");
+            }
+        }
+    }
+
     /// The function visible to the user, it calls the one named `wire_name`
     pub(crate) fn print_shared_memory_import(
         &mut self,
@@ -495,7 +522,7 @@ impl<'a> InterfaceGenerator<'a> {
         sig: &FnSig,
     ) {
         let shm = self.r#gen.shared_memory_path().to_string();
-        let name = to_rust_ident(func.item_name());
+        let name = method_name(func);
         let wire = wire_name(func);
         let async_ = if sig.async_ { "async " } else { "" };
         let await_ = if sig.async_ { ".await" } else { "" };
@@ -538,7 +565,9 @@ impl<'a> InterfaceGenerator<'a> {
         self.src.push_str(") -> ");
         let path = match func.kind {
             _ if sig.self_is_first_param => "self.",
-            FunctionKind::Static(_) | FunctionKind::AsyncStatic(_) => "Self::",
+            FunctionKind::Static(_)
+            | FunctionKind::AsyncStatic(_)
+            | FunctionKind::Constructor(_) => "Self::",
             _ => "",
         };
         let call = format!("{path}{wire}({}){await_}", args.join(", "));
@@ -562,7 +591,7 @@ impl<'a> InterfaceGenerator<'a> {
                 );
             }
             None => {
-                self.print_result_type(&func.result);
+                self.print_plain_result(func, "Self");
                 uwriteln!(self.src, "{{ {call} }}");
             }
         }
@@ -576,7 +605,7 @@ impl<'a> InterfaceGenerator<'a> {
         sig: &FnSig,
     ) {
         let shm = self.r#gen.shared_memory_path().to_string();
-        let name = to_rust_ident(func.item_name());
+        let name = method_name(func);
         let async_ = if sig.async_ { "async " } else { "" };
 
         self.rustdoc(&func.docs);
@@ -615,7 +644,12 @@ impl<'a> InterfaceGenerator<'a> {
                     "::core::result::Result<{shm}::Reply<{ty}>, {shm}::CallError>"
                 );
             }
-            None => self.print_result_type(&func.result),
+            None => {
+                self.print_plain_result(func, "Self");
+                if let FunctionKind::Constructor(_) = func.kind {
+                    self.src.push_str(" where Self: Sized");
+                }
+            }
         }
     }
 
@@ -658,12 +692,8 @@ impl<'a> InterfaceGenerator<'a> {
             }
         }
         self.src.push_str(") -> ");
-        self.print_result_type(&func.result);
-        let call = format!(
-            "T_::{}({}){await_}",
-            to_rust_ident(func.item_name()),
-            args.join(", ")
-        );
+        self.print_plain_result(func, "T_");
+        let call = format!("T_::{}({}){await_}", method_name(func), args.join(", "));
         if typed.stream_result.is_some() {
             uwriteln!(self.src, "{{ {call}.into_inner() }}");
         } else if typed.result.is_some() {

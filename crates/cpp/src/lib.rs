@@ -3376,7 +3376,7 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for CppInterfaceGenerator<'a> 
                     {
                         // functional safety requires the option to use a different allocator, so move new into the implementation
                         let func2 = Function {
-                            name: "$alloc".to_string(),
+                            name: shared_memory::ALLOC.to_string(),
                             kind: FunctionKind::Static(id),
                             // same params as constructor
                             params: func.params.clone(),

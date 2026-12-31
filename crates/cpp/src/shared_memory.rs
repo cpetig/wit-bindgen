@@ -24,15 +24,20 @@ macro_rules! lines {
     }};
 }
 
+/// The made up name of the static function `New` of an exported resource
+pub(crate) const ALLOC: &str = "$alloc";
+
 impl Cpp {
     pub(crate) fn typed_function(
         &self,
         resolve: &Resolve,
         interface: Option<&WorldKey>,
+        import: bool,
         func: &Function,
     ) -> Option<TypedFunction> {
         let state = self.shared_memory.as_ref()?;
-        state.function(resolve, interface, func).cloned()
+        let typed = state.function(resolve, interface, import, func);
+        typed.cloned()
     }
 
     /// The namespace of the host interface, which contains the aliases as well
@@ -435,7 +440,19 @@ fn tag_type(state: &SharedMemory, id: TypeId) -> &'static str {
 
 impl CppInterfaceGenerator<'_> {
     pub(crate) fn typed_function(&self, func: &Function) -> Option<TypedFunction> {
-        self.r#gen.typed_function(self.resolve, self._name, func)
+        // functions of the world have a made up name
+        let interface = self._name.filter(|_| self.interface.is_some());
+        let import = self.in_guest_import;
+        if let (ALLOC, FunctionKind::Static(id)) = (func.name.as_str(), &func.kind) {
+            // the parameters are the ones of the constructor
+            let resource = self.resolve.types[*id].name.as_ref().unwrap();
+            let constructor = Function {
+                name: format!("[constructor]{resource}"),
+                ..func.clone()
+            };
+            return (self.r#gen).typed_function(self.resolve, interface, import, &constructor);
+        }
+        (self.r#gen).typed_function(self.resolve, interface, import, func)
     }
 
     fn shared_memory_type(&self, name: &str, ty: &Type) -> String {

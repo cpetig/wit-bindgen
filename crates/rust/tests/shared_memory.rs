@@ -126,8 +126,16 @@ fn selecting() {
     assert!(src.contains("__shared_memory_g"));
     let error = generate(wit, "a:b/i@1.0.0#h").unwrap_err();
     assert!(error.contains("unused `shared_memory` selector"), "{error}");
-    let error = generate("world w { import f: func(s: string); }", "all").unwrap_err();
-    assert!(error.contains("directly inside of a world"), "{error}");
+    // functions of the world
+    let wit = "interface i { f: func(s: string); }
+        world w { import i; import g: func(s: string); export g: func(s: list<u8>); }";
+    let src = generate(wit, "$root#g").unwrap();
+    assert!(src.contains("__shared_memory_g(") && src.contains("__shared_memory_g<"));
+    assert!(!src.contains("__shared_memory_f"));
+    assert!(src.contains("wasm_shm::Block<wasm_shm::flat::String<u32>>"));
+    assert!(src.contains("wasm_shm::Input<'_, wasm_shm::flat::Vec<u8, u32>>"));
+    let src = generate(wit, "a:b/i@1.0.0").unwrap();
+    assert!(!src.contains("__shared_memory_g"));
 }
 
 #[test]
@@ -154,19 +162,61 @@ fn unsupported() {
             "`stream` inside of shared memory",
         ),
         (
-            "func(l: list<list<u8, 4>>)",
-            "`fixed-length list` has no flat",
+            "func(l: list<list<u8, 4000000>>)",
+            "fixed length of more than",
         ),
-        ("func(m: map<u8, u8>)", "`map` has no flat"),
     ] {
         let error = function(signature).unwrap_err();
         assert!(error.contains(expected), "{signature}: {error}");
         assert!(error.contains("a:b/i@1.0.0#f"), "{signature}: {error}");
     }
-    let constructor =
-        "interface i { resource r { constructor(s: string); } } world w { import i; }";
-    let error = generate(constructor, "all").unwrap_err();
-    assert!(error.contains("constructors"), "{error}");
+    // the new resource can't be next to a text in shared memory
+    let error = constructor("constructor(s: string) -> result<r, string>").unwrap_err();
+    assert!(error.contains("`own` inside of shared memory"), "{error}");
+}
+
+fn constructor(signature: &str) -> Result<String, String> {
+    let wit = format!(
+        "interface i {{ resource r {{ {signature}; }} }} world w {{ import i; export i; }}"
+    );
+    let src = generate(&wit, "all")?;
+    Ok(src.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[test]
+fn constructors() {
+    let block = "s: &wasm_shm::Block<wasm_shm::flat::String<u32>>";
+    let input = "s: wasm_shm::Input<'_, wasm_shm::flat::String<u32>>";
+    for (signature, result) in [
+        ("constructor(s: string)", "Self"),
+        (
+            "constructor(s: string) -> result<r, u8>",
+            "::core::result::Result<Self, u8>",
+        ),
+    ] {
+        let src = constructor(signature).unwrap();
+        let src = src.replace(&format!("new({block})"), &format!("new( {block}, )"));
+        let src = src.replace(&format!("new({input})"), &format!("new( {input}, )"));
+        let src = src
+            .replace("Self: Sized,", "Self: Sized")
+            .replace("Sized {", "Sized;");
+        for expected in [
+            // rustfmt splits the longer one into several lines
+            format!("pub fn new( {block}, ) -> {result} {{"),
+            format!("fn new( {input}, ) -> {result} where Self: Sized"),
+        ] {
+            assert!(src.contains(&expected), "`{expected}` not found in {src}");
+        }
+    }
+}
+
+#[test]
+fn map_and_fixed_length() {
+    let src = function("func(m: map<string, list<list<u16, 3>, 2>>)").unwrap();
+    let src = src.split_whitespace().collect::<String>();
+    let expected =
+        "wasm_shm::flat::Vec<wasm_shm::flat::Tuple2<wasm_shm::flat::String<u32>,[[u16;3];2]>,u32>";
+    assert!(src.replace(",>", ">").contains(expected), "{src}");
 }
 
 #[test]

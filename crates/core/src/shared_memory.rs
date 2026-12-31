@@ -37,7 +37,7 @@
 use crate::{dealias, wit_parser::*};
 use anyhow::{Result, anyhow, bail};
 use heck::*;
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
 
 /// The host interface providing `memory-block`
@@ -45,6 +45,11 @@ pub const EXCHANGE: &str = "test:shm/exchange";
 /// Optional: a component managing a pool of blocks and sending them to several subscribers. If a world
 /// imports this the generators for C++ and C add a typed `Topic` to it.
 pub const PUB_SUB: &str = "test:shm/pub-sub";
+/// Functions which are directly inside of the world, this is how the options select them
+const ROOT: &str = "$root";
+/// Import and export are different functions, even if they have the same name
+const ROOT_IMPORT: &str = "import $root";
+const ROOT_EXPORT: &str = "export $root";
 const BLOCK: &str = "memory-block";
 const RETURNED: &str = "returned";
 /// The crate `flat` has a separate type for each size
@@ -78,8 +83,49 @@ impl TypedFunction {
     }
 }
 
+/// Where a function is defined
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Container {
+    Interface(InterfaceId),
+    Import(WorldId),
+    Export(WorldId),
+}
+
+impl Container {
+    fn functions(self, resolve: &Resolve) -> Vec<Function> {
+        let direct = |items: &IndexMap<WorldKey, WorldItem>| {
+            let functions = items.values().filter_map(|item| match item {
+                WorldItem::Function(f) => Some(f.clone()),
+                _ => None,
+            });
+            functions.collect()
+        };
+        match self {
+            Container::Interface(id) => {
+                let functions = resolve.interfaces[id].functions.values();
+                functions.cloned().collect()
+            }
+            Container::Import(id) => direct(&resolve.worlds[id].imports),
+            Container::Export(id) => direct(&resolve.worlds[id].exports),
+        }
+    }
+
+    fn function_mut<'a>(self, resolve: &'a mut Resolve, name: &str) -> &'a mut Function {
+        let items = match self {
+            Container::Interface(id) => return &mut resolve.interfaces[id].functions[name],
+            Container::Import(id) => &mut resolve.worlds[id].imports,
+            Container::Export(id) => &mut resolve.worlds[id].exports,
+        };
+        let function = items.values_mut().find_map(|item| match item {
+            WorldItem::Function(f) if f.name == name => Some(f),
+            _ => None,
+        });
+        function.expect("found by `functions`")
+    }
+}
+
 pub struct SharedMemory {
-    /// by interface and function name
+    /// by interface (see [`ROOT_IMPORT`] and [`ROOT_EXPORT`]) and function name
     funcs: HashMap<(String, String), TypedFunction>,
     /// unmodified copy, the types above refer to it
     pub resolve: Resolve,
@@ -89,7 +135,8 @@ pub struct SharedMemory {
 }
 
 /// Change the signatures of the functions selected by `filters`: "all", interfaces
-/// (`a:b/c@1.0.0`) or single functions (`a:b/c@1.0.0#d`). `None` if there is nothing to do.
+/// (`a:b/c@1.0.0`) or single functions (`a:b/c@1.0.0#d`). The functions directly inside of the
+/// world belong to an interface named `$root`. `None` if there is nothing to do.
 pub fn apply(
     filters: &[String],
     resolve: &mut Resolve,
@@ -133,31 +180,44 @@ pub fn apply(
         selected
     };
 
-    let items: Vec<(WorldKey, InterfaceId)> = {
+    // the name for the filters, the key for `funcs`
+    let mut items = vec![
+        (
+            ROOT.to_string(),
+            ROOT_IMPORT.to_string(),
+            Container::Import(world),
+        ),
+        (
+            ROOT.to_string(),
+            ROOT_EXPORT.to_string(),
+            Container::Export(world),
+        ),
+    ];
+    {
         let world = &resolve.worlds[world];
         let mut seen = HashSet::new();
-        (world.imports.iter().chain(world.exports.iter()))
-            .filter_map(|(key, item)| match item {
-                WorldItem::Interface { id, .. } => Some((key.clone(), *id)),
-                WorldItem::Function(_) | WorldItem::Type { .. } => None,
-            })
-            // an interface can be both imported and exported
-            .filter(|(_, id)| *id != exchange && seen.insert(*id))
-            .collect()
-    };
+        for (key, item) in world.imports.iter().chain(world.exports.iter()) {
+            match item {
+                // an interface can be both imported and exported
+                WorldItem::Interface { id, .. } if *id != exchange && seen.insert(*id) => {
+                    let name = resolve.name_world_key(key);
+                    items.push((name.clone(), name, Container::Interface(*id)));
+                }
+                _ => {}
+            }
+        }
+    }
     let mut changed = HashSet::new();
-    for (key, id) in items {
-        let interface = resolve.name_world_key(&key);
+    for (interface, key, id) in items {
         // one type of each kind for the whole interface
         let mut handles = None;
-        let names: Vec<String> = resolve.interfaces[id].functions.keys().cloned().collect();
-        for name in names {
+        for func in id.functions(&state.resolve) {
+            let name = func.name.clone();
             if !selects(&interface, &name) {
                 continue;
             }
-            let func = &state.resolve.interfaces[id].functions[&name];
             let typed = state
-                .typed_function(func)
+                .typed_function(&func)
                 .map_err(|e| e.context(format!("`{interface}#{name}` can't use shared memory")))?;
             let Some(typed) = typed else { continue };
             for ty in typed.contents() {
@@ -181,13 +241,13 @@ pub fn apply(
             };
             rewrite(resolve, id, &name, &typed, handles, returned);
             changed.insert(id);
-            state.funcs.insert((interface.clone(), name), typed);
+            state.funcs.insert((key.clone(), name), typed);
         }
     }
     if let Some(i) = (0..filters.len()).find(|i| !used.contains(i)) {
         bail!(
             "unused `shared_memory` selector `{}`: no interface or function of this world matches \
-             (functions directly inside of a world are not supported)",
+             (`$root` selects the functions directly inside of the world)",
             filters[i]
         );
     }
@@ -198,9 +258,13 @@ pub fn apply(
     // The changed interfaces refer to the exchange, so it has to be imported before them. This
     // applies to all worlds, not just the current one, to keep `resolve` valid.
     let key = WorldKey::Interface(exchange);
-    for (_, world) in resolve.worlds.iter_mut() {
-        let affected = (world.imports.values().chain(world.exports.values()))
-            .any(|item| matches!(item, WorldItem::Interface { id, .. } if changed.contains(id)));
+    for (id, world) in resolve.worlds.iter_mut() {
+        let affected = changed.contains(&Container::Import(id))
+            || changed.contains(&Container::Export(id))
+            || (world.imports.values().chain(world.exports.values())).any(|item| {
+                matches!(item, WorldItem::Interface { id, .. }
+                    if changed.contains(&Container::Interface(*id)))
+            });
         if affected {
             let item = world.imports.shift_remove(&key);
             let item = item.unwrap_or_else(|| WorldItem::Interface {
@@ -236,23 +300,52 @@ fn replace_maps(mut resolve: Resolve) -> Resolve {
 /// The equivalent of `use test:shm/exchange.{name}`
 fn import_type(
     resolve: &mut Resolve,
-    interface: InterfaceId,
+    container: Container,
     name: &str,
     original: TypeId,
 ) -> Result<TypeId> {
-    if let Some(id) = resolve.interfaces[interface].types.get(name) {
-        if dealias(resolve, *id) != original {
-            bail!("the interface already defines a different type named `{name}`");
+    let key = WorldKey::Name(name.to_string());
+    let (existing, owner) = match container {
+        Container::Interface(id) => (
+            resolve.interfaces[id].types.get(name).copied(),
+            TypeOwner::Interface(id),
+        ),
+        // exported functions use the imported types as well
+        Container::Import(id) | Container::Export(id) => (
+            match resolve.worlds[id].imports.get(&key) {
+                Some(WorldItem::Type { id, .. }) => Some(*id),
+                Some(_) => bail!("the world already imports something else named `{name}`"),
+                None => None,
+            },
+            TypeOwner::World(id),
+        ),
+    };
+    if let Some(id) = existing {
+        if dealias(resolve, id) != original {
+            bail!("there already is a different type named `{name}`");
         }
-        return Ok(*id);
+        return Ok(id);
     }
     let id = resolve.types.alloc(TypeDef {
         name: Some(name.to_string()),
-        owner: TypeOwner::Interface(interface),
+        owner,
         ..anonymous(TypeDefKind::Type(Type::Id(original)))
     });
-    let types = &mut resolve.interfaces[interface].types;
-    types.insert(name.to_string(), id);
+    match container {
+        Container::Interface(interface) => {
+            let types = &mut resolve.interfaces[interface].types;
+            types.insert(name.to_string(), id);
+        }
+        Container::Import(world) | Container::Export(world) => {
+            // the functions follow the types
+            let imports = &mut resolve.worlds[world].imports;
+            let position = (imports.values())
+                .position(|item| matches!(item, WorldItem::Function(_)))
+                .unwrap_or(imports.len());
+            let span = Default::default();
+            imports.shift_insert(position, key, WorldItem::Type { id, span });
+        }
+    }
     Ok(id)
 }
 
@@ -279,13 +372,13 @@ struct Handles {
 
 fn rewrite(
     resolve: &mut Resolve,
-    interface: InterfaceId,
+    container: Container,
     name: &str,
     typed: &TypedFunction,
     handles: Handles,
     returned: Option<TypeId>,
 ) {
-    let func = &mut resolve.interfaces[interface].functions[name];
+    let func = container.function_mut(resolve, name);
     for (param, ty) in func.params.iter_mut().zip(&typed.params) {
         if ty.is_some() {
             param.ty = handles.borrow;
@@ -479,8 +572,9 @@ impl SharedMemory {
             | FunctionKind::Method(_)
             | FunctionKind::AsyncMethod(_)
             | FunctionKind::Static(_)
-            | FunctionKind::AsyncStatic(_) => {}
-            _ => bail!("constructors, getters and setters are not implemented"),
+            | FunctionKind::AsyncStatic(_)
+            | FunctionKind::Constructor(_) => {}
+            _ => bail!("getters and setters are not implemented"),
         }
         Ok(Some(typed))
     }
@@ -493,14 +587,20 @@ impl SharedMemory {
         }
     }
 
-    /// The original types of a function whose signature got changed
+    /// The original types of a function whose signature got changed. `interface` is `None` for a
+    /// function directly inside of the world, only then `import` matters.
     pub fn function(
         &self,
         resolve: &Resolve,
         interface: Option<&WorldKey>,
+        import: bool,
         func: &Function,
     ) -> Option<&TypedFunction> {
-        let interface = resolve.name_world_key(interface?);
+        let interface = match interface {
+            Some(key) => resolve.name_world_key(key),
+            None if import => ROOT_IMPORT.to_string(),
+            None => ROOT_EXPORT.to_string(),
+        };
         self.funcs.get(&(interface, func.name.clone()))
     }
 

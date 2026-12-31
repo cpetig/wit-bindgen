@@ -900,7 +900,10 @@ pub mod vtable{ordinal} {{
             uwriteln!(self.src, "impl {name} {{");
             sig.update_for_func(&func, should_return_self);
         }
-        if let Some(typed) = self.r#gen.typed_function(self.resolve, interface, func) {
+        if let Some(typed) =
+            self.r#gen
+                .typed_function(self.resolve, interface, self.in_import, func)
+        {
             self.print_shared_memory_import(func, &typed, &sig);
             sig.private = true;
             sig.name = Some(shared_memory::wire_name(func));
@@ -1342,7 +1345,9 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
 
         self.generate_payloads("[export]", func, interface);
 
-        let shared_memory = self.r#gen.typed_function(self.resolve, interface, func);
+        let shared_memory =
+            self.r#gen
+                .typed_function(self.resolve, interface, self.in_import, func);
         if let Some(typed) = &shared_memory {
             let mut sig = FnSig {
                 async_,
@@ -1795,7 +1800,10 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
         sig: &FnSig,
         should_return_self: Option<ChainingMode>,
     ) {
-        match self.r#gen.typed_function(self.resolve, interface, func) {
+        match self
+            .r#gen
+            .typed_function(self.resolve, interface, self.in_import, func)
+        {
             Some(typed) => self.print_shared_memory_export(func, &typed, sig),
             None => {
                 self.print_signature(func, true, sig, should_return_self);

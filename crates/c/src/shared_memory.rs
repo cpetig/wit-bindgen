@@ -760,8 +760,9 @@ impl C {
 impl InterfaceGenerator<'_> {
     pub(crate) fn typed_function(&self, func: &Function) -> Option<TypedFunction> {
         let state = self.r#gen.shared_memory.as_ref()?;
-        let (_, key) = self.interface?;
-        state.function(self.resolve, Some(key), func).cloned()
+        let key = self.interface.map(|(_, key)| key);
+        let typed = state.function(self.resolve, key, self.in_import, func);
+        typed.cloned()
     }
 
     /// C type of a parameter which is passed in shared memory

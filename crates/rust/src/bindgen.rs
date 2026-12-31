@@ -1274,10 +1274,22 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 }
                 self.push_str(&prev_src);
                 let constructor_type = match &func.kind {
-                    _ if self.shared_memory => {
+                    kind if self.shared_memory => {
                         let name = crate::shared_memory::wire_name(func);
-                        self.push_str(&format!("{name}::<T_>"));
-                        None
+                        if let FunctionKind::Constructor(id) = kind {
+                            let return_type =
+                                classify_constructor_return_type(resolve, *id, &func.result);
+                            let ty = resolve.types[*id].name.as_deref().unwrap();
+                            let ty = ty.to_upper_camel_case();
+                            if let ConstructorReturnType::Self_ = return_type {
+                                self.push_str(&format!("{ty}::new("));
+                            }
+                            self.push_str(&format!("{name}::<T_>"));
+                            Some((ty, return_type))
+                        } else {
+                            self.push_str(&format!("{name}::<T_>"));
+                            None
+                        }
                     }
                     FunctionKind::Freestanding
                     | FunctionKind::AsyncFreestanding

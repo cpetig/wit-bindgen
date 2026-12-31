@@ -42,6 +42,9 @@ use std::collections::{HashMap, HashSet};
 
 /// The host interface providing `memory-block`
 pub const EXCHANGE: &str = "test:shm/exchange";
+/// Optional: a component managing a pool of blocks and sending them to several subscribers. If a world
+/// imports this the generators for C++ and C add a typed `Topic` to it.
+pub const PUB_SUB: &str = "test:shm/pub-sub";
 const BLOCK: &str = "memory-block";
 const RETURNED: &str = "returned";
 /// The crate `flat` has a separate type for each size
@@ -487,12 +490,18 @@ impl SharedMemory {
 
     /// Is there a stream of memory blocks?
     pub fn has_streams(&self) -> bool {
-        (self.funcs.values()).any(|f| {
-            f.stream_params
-                .iter()
-                .chain([&f.stream_result])
-                .any(|s| s.is_some())
-        })
+        !self.stream_types().is_empty()
+    }
+
+    /// The types of the elements of streams, in a stable order
+    pub fn stream_types(&self) -> IndexSet<Type> {
+        let mut funcs: Vec<_> = self.funcs.iter().collect();
+        // independent of the order inside of the map
+        funcs.sort_by_key(|(key, _)| *key);
+        (funcs.iter())
+            .flat_map(|(_, f)| f.stream_params.iter().chain([&f.stream_result]).flatten())
+            .copied()
+            .collect()
     }
 
     /// Unique name of the interface or world defining a type, in snake case

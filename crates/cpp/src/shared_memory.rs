@@ -161,6 +161,67 @@ impl Cpp {
         self.shared_memory = Some(state);
     }
 
+    /// Typed access to the imported pub-sub interface (`namespace`)
+    pub(crate) fn define_topic(&mut self, resolve: &Resolve, namespace: &[String]) {
+        let has_streams = (self.shared_memory.as_ref()).is_some_and(|state| state.has_streams());
+        // without coroutines there is no `Stream` either
+        if !has_streams || self.opts.std_future_api() {
+            return;
+        }
+        let exchange = self.exchange_namespace(resolve);
+        self.h_src.change_namespace(namespace);
+        lines!(
+            self.h_src.src,
+            "/// Publish values of type `T` to any number of subscribers, without copying them.
+            ///
+            /// To offer it to other components define a function returning `stream<T>` in WIT, the
+            /// implementation returns `Subscribe`. Destroying the topic ends all streams, after the
+            /// subscribers got the remaining messages. It has to exist until its tasks are finished.
+            template <class T> class Topic {{
+            using Types = {exchange}::SharedMemoryTypes;
+            using Block = {exchange}::Block<T>;
+            using Result = {exchange}::Expected<void>;
+            Publisher publisher_;
+
+            public:
+            /// A pool of buffers with this size in bytes. It has to be larger than the number of messages
+            /// which all subscribers together have received and still keep, otherwise `Publish`
+            /// waits for them. The rest is available for unread messages.
+            Topic(uint32_t buffers, uint32_t size) : publisher_(buffers, size) {{}}
+
+            /// Only gets what is published from now on. Up to `queue` unread messages are kept for a slow
+            /// subscriber, then the oldest one is lost for each new one. So 1 means: only the latest.
+            {exchange}::Stream<T> Subscribe(uint32_t queue) const {{
+            return publisher_.GetStream(queue);
+            }}
+
+            /// Wait for a free buffer, write a value in place and send it to all subscribers.
+            /// `f` is a `bool(wit::flat::Writer &, T &)`, the result `false` gives up.
+            /// This doesn't wait for subscribers to read, see `Subscribe`.
+            template <class F> wit::Task<Result> Publish(F f) const {{
+            auto block = co_await publisher_.Allocate();
+            auto written = wit::shm::detail::write<T, Types>(block, f);
+            if (!written.has_value())
+            co_return written;
+            co_return co_await Send(std::move(block));
+            }}
+
+            /// Send existing data, for example from a different topic, without copying it
+            wit::Task<Result> Forward(Block block) const {{
+            co_return co_await Send(std::move(block).into_memory_block());
+            }}
+
+            private:
+            wit::Task<Result> Send(typename Types::MemoryBlock block) const {{
+            auto sent = co_await publisher_.Publish(std::move(block));
+            if (!sent.has_value())
+            co_return wit::shm::detail::host_error(sent.error());
+            co_return Result();
+            }}
+            }};"
+        );
+    }
+
     fn flat_named(&mut self, state: &SharedMemory, id: TypeId) {
         let ty = &state.resolve.types[id];
         let namespace = self.record_namespace(state, id);

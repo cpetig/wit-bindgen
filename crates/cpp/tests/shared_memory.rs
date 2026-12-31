@@ -32,6 +32,15 @@ const SHM: &str = "
         }
         variant returned { in-place, other(memory-block), overflow(bytes) }
     }
+    interface pub-sub {
+        use exchange.{memory-block, bytes, error};
+        resource publisher {
+            constructor(elements: u32, element-size: bytes);
+            get-stream: func(queue: u32) -> stream<memory-block>;
+            allocate: async func() -> memory-block;
+            publish: async func(value: memory-block) -> result<_, error>;
+        }
+    }
 ";
 const WIT: &str = include_str!("shared_memory/test.wit");
 
@@ -187,6 +196,7 @@ fn temp_dir(name: &str) -> PathBuf {
 fn compile_for_wasm() {
     compile_wit_for_wasm(WIT, "");
     compile_wit_for_wasm(STREAMS, "_streams");
+    compile_wit_for_wasm(TOPICS, "_topics");
 }
 
 fn compile_wit_for_wasm(wit: &str, suffix: &str) {
@@ -236,6 +246,7 @@ fn compile_wit_for_wasm(wit: &str, suffix: &str) {
 fn compile_symmetric() {
     compile_wit_symmetric(WIT, "");
     compile_wit_symmetric(STREAMS, "_streams");
+    compile_wit_symmetric(TOPICS, "_topics");
 }
 
 fn compile_wit_symmetric(wit: &str, suffix: &str) {
@@ -371,4 +382,41 @@ fn streams() {
             "w_flat_string_block_t w_flat_string_from_memory_block(",
         ],
     );
+}
+
+/// The world of a producer imports the interface for publishing
+const TOPICS: &str = "package a:b@1.0.0;
+    interface i { type t = string; f: func(s: stream<string>) -> stream<list<u8>>; g: func() -> stream<t>; }
+    world w { import test:shm/pub-sub; export i; }";
+
+#[test]
+fn topics() {
+    let cpp_header = |wit| header(&generate(cpp("all"), SHM, wit).unwrap(), "w_cpp.h");
+    let c_header = |wit| header(&generate(c_opts("all").build(), SHM, wit).unwrap(), "w.h");
+    assert_contains(
+        &cpp_header(TOPICS),
+        &[
+            "template <class T> class Topic {",
+            "::test::shm::exchange::Stream<T> Subscribe(uint32_t queue) const {",
+        ],
+    );
+    let src = c_header(TOPICS);
+    for ty in ["w_flat_string", "w_flat_list_u8"] {
+        // once, although there is an alias
+        let new = format!("{ty}_topic_t {ty}_topic_new(uint32_t buffers, uint32_t size);");
+        assert_eq!(src.matches(&new).count(), 1, "{src}");
+    }
+    assert_contains(
+        &src,
+        &[
+            "w_subtask_status_t w_flat_string_topic_send(w_flat_string_topic_t topic, \
+             w_flat_string_block_t block, test_shm_pub_sub_result_void_error_t *result);",
+        ],
+    );
+    // neither without the interface, nor without a stream
+    let without_stream = TOPICS.replace("stream<", "list<");
+    for wit in [STREAMS, &without_stream] {
+        assert!(!cpp_header(wit).contains("class Topic"));
+        assert!(!c_header(wit).contains("_topic_"));
+    }
 }

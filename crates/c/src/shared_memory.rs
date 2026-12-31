@@ -11,7 +11,7 @@ use heck::*;
 use indexmap::IndexSet;
 use std::fmt::Write as _;
 use wit_bindgen_core::{
-    shared_memory::{EXCHANGE, SharedMemory, TypedFunction},
+    shared_memory::{EXCHANGE, PUB_SUB, SharedMemory, TypedFunction},
     uwriteln,
     wit_parser::*,
 };
@@ -37,6 +37,63 @@ impl Names {
             .replace("$HANDLE", self.handle)
     }
 }
+
+/// Typed access to the pub-sub interface (`$p`)
+const TOPIC_TYPE: &str = "
+// Publishes values to any number of subscribers, without copying them. To offer it to other
+// components define a function returning a stream in WIT, which returns `$T_topic_subscribe`.
+// To publish a value: `$T_topic_allocate`, `$T_create`, fill in the value,
+// `$T_publish`, drop the buffer, and then `$T_topic_send`.
+typedef struct $T_topic_t {
+  $p_own_publisher_t publisher;
+} $T_topic_t;
+
+";
+/// documentation, signature and body
+const TOPIC: &[(&str, &str, &str)] = &[
+    (
+        "// A pool of buffers with this size in bytes. It has to be larger than the number of messages which
+// all subscribers together have received and still keep, otherwise `$T_topic_allocate`
+// waits for them. The rest is available for unread messages.
+",
+        "$T_topic_t $T_topic_new(uint32_t buffers, uint32_t size)",
+        "return ($T_topic_t) { $p_constructor_publisher(buffers, size) };",
+    ),
+    (
+        "// Ends all streams, after the subscribers got the remaining messages. Not before the calls of
+// `$T_topic_allocate` and `$T_topic_send` returned.
+",
+        "void $T_topic_drop($T_topic_t topic)",
+        "$p_publisher_drop_own(topic.publisher);",
+    ),
+    (
+        "// Only gets what is published from now on. Up to `queue` unread messages are kept for a slow
+// subscriber, then the oldest one is lost for each new one. So 1 means: only the latest.
+// Each element is a block containing a `$T_t`.
+",
+        "$p_stream_own_memory_block_t $T_topic_subscribe($T_topic_t topic, uint32_t queue)",
+        "return $p_method_publisher_get_stream($p_borrow_publisher(topic.publisher), queue);",
+    ),
+    (
+        "// Wait for a free buffer. `buffer` has to stay valid until the subtask returned.
+",
+        "$w_subtask_status_t $T_topic_allocate($T_topic_t topic, $x_own_memory_block_t *buffer)",
+        "return $p_method_publisher_allocate($p_borrow_publisher(topic.publisher), buffer);",
+    ),
+    (
+        "// Send a block to all subscribers, this can also be an existing one, for example from a different
+// topic. The block is dropped. This doesn't wait for subscribers to read, but the call can be delayed like any
+// other: `result` has to stay valid until the subtask returned, check it with `$T_topic_sent`.
+",
+        "$w_subtask_status_t $T_topic_send($T_topic_t topic, $T_block_t block, $p_result_void_error_t *result)",
+        "return $p_method_publisher_publish($p_borrow_publisher(topic.publisher), ($x_own_memory_block_t) { block.__handle }, result);",
+    ),
+    (
+        "",
+        "$w_shm_status_t $T_topic_sent(const $p_result_void_error_t *result)",
+        "return result->is_err ? $W_SHM_HOST_ERROR(result->val.err) : $W_SHM_OK;",
+    ),
+];
 
 /// Generates the types and functions in the order of their dependencies
 struct Types<'a> {
@@ -632,6 +689,46 @@ impl C {
     }
 }
 
+impl C {
+    /// Functions to publish each type which is the element of a stream, called after the definition
+    /// of the pub-sub interface
+    pub(crate) fn define_topics(&mut self, resolve: &Resolve, key: &WorldKey) {
+        let Some(state) = &self.shared_memory else {
+            return;
+        };
+        let identifier =
+            |key: &WorldKey| interface_identifier(key, resolve, false, &self.renamed_interfaces);
+        let (exchange, _) = (resolve.interfaces.iter())
+            .find(|(id, _)| is_exchange(resolve, *id))
+            .expect("checked by shared_memory::apply");
+        let names = Names {
+            world: self.world.to_snake_case(),
+            exchange: identifier(&WorldKey::Interface(exchange)),
+            handle: "",
+        };
+        let pub_sub = identifier(key);
+        let (mut header, mut source) = (String::new(), String::new());
+        // different types can have the same name after resolving aliases
+        let types: IndexSet<String> = (state.stream_types().iter())
+            .map(|ty| format!("{}_flat_{}", names.world, name(state, ty)))
+            .collect();
+        for ty in types {
+            let expand = |template: &str| {
+                (names.expand(template))
+                    .replace("$T", &ty)
+                    .replace("$p", &pub_sub)
+            };
+            header.push_str(&expand(TOPIC_TYPE));
+            for (docs, signature, body) in TOPIC {
+                header.push_str(&expand(&format!("{docs}{signature};\n")));
+                source.push_str(&expand(&format!("\n{signature} {{\n  {body}\n}}\n")));
+            }
+        }
+        self.src.h_defs(&header);
+        self.src.c_helpers(&source);
+    }
+}
+
 impl InterfaceGenerator<'_> {
     pub(crate) fn typed_function(&self, func: &Function) -> Option<TypedFunction> {
         let state = self.r#gen.shared_memory.as_ref()?;
@@ -688,4 +785,9 @@ impl InterfaceGenerator<'_> {
 /// Is this the interface which has to precede [`C::define_shared_memory`]?
 pub(crate) fn is_exchange(resolve: &Resolve, id: InterfaceId) -> bool {
     resolve.id_of(id).as_deref() == Some(EXCHANGE)
+}
+
+/// Is this the interface which has to precede [`C::define_topics`]?
+pub(crate) fn is_pub_sub(resolve: &Resolve, id: InterfaceId) -> bool {
+    resolve.id_of(id).as_deref() == Some(PUB_SUB)
 }

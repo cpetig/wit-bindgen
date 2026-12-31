@@ -841,6 +841,9 @@ impl WorldGenerator for Cpp {
                 if full_name == wit_bindgen_core::shared_memory::EXCHANGE {
                     self.define_shared_memory(&namespace, true);
                 }
+                if full_name == wit_bindgen_core::shared_memory::PUB_SUB {
+                    self.define_topic(resolve, &namespace);
+                }
                 self.finish_file(&namespace, store);
             }
             Some((_, val)) => {

@@ -311,6 +311,9 @@ impl WorldGenerator for C {
         if shared_memory::is_exchange(resolve, id) {
             self.define_shared_memory(resolve, name);
         }
+        if shared_memory::is_pub_sub(resolve, id) {
+            self.define_topics(resolve, name);
+        }
         Ok(())
     }
 

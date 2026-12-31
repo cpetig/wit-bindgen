@@ -128,9 +128,9 @@ struct Cpp {
     vtable_decls: Source,
     future_vtables: HashSet<String>,
     stream_vtables: HashSet<String>,
-    /// `--async-api future`: wit::StreamProperties<wit::Void> (for a stream
-    /// without payload) has been emitted
-    stream_unit_defined: bool,
+    /// `--async-api future`: types with an emitted `wit::StreamProperties`. Import and export can use
+    /// the same C++ type.
+    stream_properties: HashSet<String>,
     dependencies: Includes,
     includes: Vec<String>,
     exported_symbols: Vec<String>,
@@ -525,7 +525,6 @@ impl Cpp {
             sizes,
             in_guest_import,
             wasm_import_module,
-            lift_lower_defined: Default::default(),
         })
     }
 
@@ -1281,8 +1280,6 @@ struct CppInterfaceGenerator<'a> {
     sizes: SizeAlign,
     in_guest_import: bool,
     pub wasm_import_module: Option<String>,
-    #[allow(dead_code)]
-    lift_lower_defined: HashSet<Type>,
 }
 
 impl CppInterfaceGenerator<'_> {
@@ -3975,19 +3972,11 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
     }
 
     fn lower_lift_stream(&mut self, payload: Option<&Type>) {
-        match payload {
-            Some(tp) => {
-                if !self.r#gen.lift_lower_defined.insert(*tp) {
-                    return;
-                }
-            }
-            None => {
-                if std::mem::replace(&mut self.r#gen.r#gen.stream_unit_defined, true) {
-                    return;
-                }
-            }
-        }
         let typestr = self.r#gen.stream_payload_type_name(payload, &Vec::new());
+        let absolute = typestr.trim_start_matches("::").to_string();
+        if !self.r#gen.r#gen.stream_properties.insert(absolute) {
+            return;
+        }
         let symmetric = self.r#gen.r#gen.opts.symmetric;
         let mut bindgen = FunctionBindgen::new(self.r#gen, Vec::new());
         let lift = if let Some(ty) = payload {

@@ -268,13 +268,6 @@ fn compile_wit_symmetric(wit: &str, suffix: &str) {
         ("task", wit_bindgen_cpp::AsyncApi::default()),
         ("future", wit_bindgen_cpp::AsyncApi::Future),
     ] {
-        // `StreamProperties` gets defined twice if a stream is both imported and exported,
-        // independent of shared memory
-        let import = wit.replace("export i;", "");
-        let wit = match name {
-            "future" if !suffix.is_empty() => import.as_str(),
-            _ => wit,
-        };
         let mut opts = wit_bindgen_cpp::Opts::default();
         opts.shared_memory = vec!["all".to_string()];
         opts.symmetric = true;

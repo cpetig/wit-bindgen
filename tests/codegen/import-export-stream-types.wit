@@ -1,0 +1,39 @@
+//@ async = true
+
+// The same types as elements of streams, both imported and exported
+package a:b;
+
+interface t {
+    record item {
+        name: string,
+        value: u32,
+    }
+    enum e { x, y }
+    resource r;
+}
+
+interface i {
+    use t.{item, e};
+    type name = string;
+    type items = list<item>;
+    record own-item {
+        x: u8,
+    }
+    bytes: func(s: stream<u8>) -> stream<u8>;
+    names: func(s: stream<name>) -> stream<string>;
+    records: func(s: stream<item>) -> stream<e>;
+    lists: func(s: stream<items>) -> stream<list<item>>;
+    records-of-export: func(s: stream<own-item>) -> stream;
+}
+
+interface j {
+    use t.{r};
+    handles: func(s: stream<r>);
+}
+
+world w {
+    import i;
+    import j;
+    export i;
+    export j;
+}

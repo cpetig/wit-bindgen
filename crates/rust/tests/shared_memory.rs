@@ -111,6 +111,23 @@ fn streams() {
 }
 
 #[test]
+fn futures_and_nested() {
+    let src = function(
+        "func(s: tuple<stream<string>, option<future<string>>, u32>)
+            -> result<future<list<u8>>, u8>",
+    );
+    let src = src.unwrap().split_whitespace().collect::<String>();
+    // depends on the line breaks of rustfmt
+    let src = src.replace(",)", ")").replace(",>", ">");
+    let ty = "(wasm_shm::Stream<wasm_shm::flat::String<u32>>,\
+        ::core::option::Option<wasm_shm::Future<wasm_shm::flat::String<u32>>>,u32)";
+    let ret = "::core::result::Result<wasm_shm::Future<wasm_shm::flat::Vec<u8,u32>>,u8>";
+    let expected = format!("fnf(s:{ty})->{ret}");
+    // import, trait and stub
+    assert_eq!(src.matches(&expected).count(), 3, "{expected}\n{src}");
+}
+
+#[test]
 fn functions_without_lists_are_unchanged() {
     let src = function("func(n: u32, r: borrow<r>) -> option<u32>").unwrap();
     assert!(!src.contains("wasm_shm"), "{src}");
@@ -158,7 +175,15 @@ fn unsupported() {
             "`stream` inside of shared memory",
         ),
         (
-            "func() -> option<stream<string>>",
+            "func() -> future<option<future<string>>>",
+            "`future` inside of shared memory",
+        ),
+        (
+            "func() -> tuple<stream<string>, string>",
+            "`stream` inside of shared memory",
+        ),
+        (
+            "func(l: list<stream<string>>)",
             "`stream` inside of shared memory",
         ),
         (

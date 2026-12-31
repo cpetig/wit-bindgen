@@ -5,13 +5,13 @@
 //! them to the namespace of the host interface, a struct for each record, and uses these types in
 //! the signatures of the selected functions.
 
-use crate::{Cpp, CppInterfaceGenerator, namespace};
+use crate::{Cpp, CppInterfaceGenerator, Flavor, namespace};
 use heck::*;
 use std::fmt::Write;
 use wit_bindgen_c::to_c_ident;
 use wit_bindgen_core::{
     abi::AbiVariant,
-    shared_memory::{EXCHANGE, SharedMemory, TypedFunction},
+    shared_memory::{AsyncType, EXCHANGE, SharedMemory, TypedFunction},
     uwriteln,
     wit_parser::*,
 };
@@ -36,8 +36,7 @@ impl Cpp {
         func: &Function,
     ) -> Option<TypedFunction> {
         let state = self.shared_memory.as_ref()?;
-        let typed = state.function(resolve, interface, import, func);
-        typed.cloned()
+        state.function(resolve, interface, import, func)
     }
 
     /// The namespace of the host interface, which contains the aliases as well
@@ -148,6 +147,7 @@ impl Cpp {
                     "/// A stream of blocks, perhaps shared with other subscribers of the same data
                     template <class T> struct Stream : wit::StreamReader<exchange::MemoryBlock> {
                     using Reader = wit::StreamReader<exchange::MemoryBlock>;
+                    Stream() = default;
                     Stream(Reader &&reader) : Reader(std::move(reader)) {}
                     /// Wait for the next element, its contents are checked by `Read`. There is no value after
                     /// the end. The publisher can't reuse the memory before the block is destroyed.
@@ -161,6 +161,20 @@ impl Cpp {
                     ",
                 );
             }
+        }
+        if aliases && state.has_futures() && !self.opts.std_future_api() {
+            self.dependencies.needs_wit = true;
+            self.h_src.src.push_str(
+                "/// The value is a block
+                template <class T> struct Future : wit::FutureReader<exchange::MemoryBlock> {
+                using Reader = wit::FutureReader<exchange::MemoryBlock>;
+                Future() = default;
+                Future(Reader &&reader) : Reader(std::move(reader)) {}
+                /// Wait for the value, its contents are checked by `Read`
+                wit::Task<Block<T>> Get() { co_return Block<T>(co_await this->read()); }
+                };
+                ",
+            );
         }
         for id in state.named.iter() {
             self.flat_named(&state, *id);
@@ -480,8 +494,8 @@ impl CppInterfaceGenerator<'_> {
             }
             Some(Some(ty)) => Some(self.shared_memory_type("Input", ty)),
             Some(None) => {
-                let ty = typed.stream_params[index]?;
-                self.shared_memory_stream(&ty)
+                let ty = typed.async_params[index].as_ref()?;
+                self.shared_memory_async(ty)
             }
             None if import => {
                 let exchange = self.r#gen.exchange_namespace(self.resolve);
@@ -491,10 +505,44 @@ impl CppInterfaceGenerator<'_> {
         }
     }
 
-    /// `None`: a stream of blocks without a type, as there is no coroutine to wait for the next one
-    fn shared_memory_stream(&mut self, element: &Type) -> Option<String> {
+    /// `None`: streams and futures of blocks without a type, as there is no coroutine to wait for
+    /// the next one. `Stream` and `Future` are derived from the plain ones, so there are implicit
+    /// conversions, also for the types containing them.
+    fn shared_memory_async(&mut self, ty: &AsyncType) -> Option<String> {
         self.r#gen.dependencies.needs_wit_shm = true;
-        (!self.r#gen.opts.std_future_api()).then(|| self.shared_memory_type("Stream", element))
+        (!self.r#gen.opts.std_future_api()).then(|| self.async_type(ty))
+    }
+
+    fn async_type(&mut self, ty: &AsyncType) -> String {
+        match ty {
+            AsyncType::Stream(ty) => self.shared_memory_type("Stream", ty),
+            AsyncType::Future(ty) => self.shared_memory_type("Future", ty),
+            AsyncType::Option(ty) => {
+                self.r#gen.dependencies.needs_optional = true;
+                format!("std::optional<{}>", self.async_type(ty))
+            }
+            AsyncType::Result(ok, err) => {
+                self.r#gen.dependencies.needs_expected = true;
+                let ok = match ok {
+                    Some(ty) => self.async_type(ty),
+                    None => "void".to_string(),
+                };
+                let err = match err {
+                    Some(ty) => self.async_type(ty),
+                    None => {
+                        self.r#gen.dependencies.needs_wit = true;
+                        "wit::Void".to_string()
+                    }
+                };
+                format!("std::expected<{ok}, {err}>")
+            }
+            AsyncType::Tuple(types) => {
+                self.r#gen.dependencies.needs_tuple = true;
+                let types: Vec<_> = (types.iter()).map(|ty| self.async_type(ty)).collect();
+                format!("std::tuple<{}>", types.join(", "))
+            }
+            AsyncType::Other(ty) => self.type_name(ty, &[], Flavor::InStruct),
+        }
     }
 
     pub(crate) fn shared_memory_result(
@@ -503,8 +551,8 @@ impl CppInterfaceGenerator<'_> {
         variant: AbiVariant,
     ) -> Option<String> {
         let typed = self.typed_function(func)?;
-        if let Some(ty) = &typed.stream_result {
-            return self.shared_memory_stream(ty);
+        if let Some(ty) = &typed.async_result {
+            return self.shared_memory_async(ty);
         }
         let ty = typed.result?;
         let name = if is_import(variant) { "Block" } else { "Reply" };

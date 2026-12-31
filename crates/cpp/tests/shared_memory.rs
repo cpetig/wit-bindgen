@@ -198,6 +198,7 @@ fn compile_for_wasm() {
     compile_wit_for_wasm(STREAMS, "_streams");
     compile_wit_for_wasm(TOPICS, "_topics");
     compile_wit_for_wasm(ROOT, "_root");
+    compile_wit_for_wasm(NESTED, "_nested");
 }
 
 fn compile_wit_for_wasm(wit: &str, suffix: &str) {
@@ -251,6 +252,7 @@ fn compile_symmetric() {
     // the symbols of import and export would be the same
     let root = ROOT.replace("export both:", "export second:");
     compile_wit_symmetric(&root, "_root");
+    compile_wit_symmetric(NESTED, "_nested");
 }
 
 fn compile_wit_symmetric(wit: &str, suffix: &str) {
@@ -358,6 +360,51 @@ fn damaged_blocks() {
 const STREAMS: &str = "package a:b@1.0.0;
     interface i { f: func(s: stream<string>) -> stream<list<u8>>; }
     world w { import i; export i; }";
+
+/// Futures, and streams inside of other types
+const NESTED: &str = "package a:b@1.0.0;
+    interface i {
+        resource r;
+        type data = stream<list<u8>>;
+        f: func(s: future<string>) -> future<result<list<u8>, string>>;
+        g: func(s: tuple<data, future<string>, u32, stream<u8>>) -> tuple<data, future<result<_, string>>>;
+        h: async func(s: option<future<string>>, n: u32, l: string) -> option<data>;
+        k: async func(s: result<data, future<string>>) -> result<data, u32>;
+        l: func(s: result<data>) -> result<option<data>>;
+        m: func(r: own<r>) -> option<tuple<own<r>, data>>;
+        n: func(r: borrow<r>, s: option<tuple<borrow<r>, data>>);
+    }
+    world w { import i; export i; }";
+
+#[test]
+fn nested() {
+    let src = header(&generate(cpp("all"), SHM, NESTED).unwrap(), "w_cpp.h");
+    let shm = "::test::shm::exchange";
+    let data = format!("{shm}::Stream<wit::flat::List<uint8_t>>");
+    let future = format!("{shm}::Future<wit::flat::String>");
+    for expected in [
+        format!("G(std::tuple<{data}, {future}, uint32_t, wit::StreamReader<uint8_t>> s);"),
+        format!("wit::Task<std::optional<{data}>> H(std::optional<{future}> s, uint32_t n, "),
+        format!("K(std::expected<{data}, {future}> s);"),
+    ] {
+        // the same for import and export
+        assert_eq!(src.matches(&expected).count(), 2, "{expected} {src}");
+    }
+    let src = header(
+        &generate(c_opts("all").build(), SHM, NESTED).unwrap(),
+        "w.h",
+    );
+    assert_contains(
+        &src,
+        &[
+            "// The value of `s` is a block containing a `w_flat_string_t` \
+             // The value of the future is a block containing a `w_flat_result_list_u8_string_t`",
+            "// Each element of `s.f0` is a block containing a `w_flat_list_u8_t` \
+             // The value of `s.f1` is a block",
+            "// The value of `s.val.err` is a block",
+        ],
+    );
+}
 
 /// Constructors, and functions directly inside of the world
 const ROOT: &str = "package a:b@1.0.0;

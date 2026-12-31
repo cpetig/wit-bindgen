@@ -11,7 +11,7 @@ use heck::*;
 use indexmap::IndexSet;
 use std::fmt::Write as _;
 use wit_bindgen_core::{
-    shared_memory::{EXCHANGE, PUB_SUB, SharedMemory, TypedFunction},
+    shared_memory::{AsyncType, EXCHANGE, PUB_SUB, SharedMemory, TypedFunction},
     uwriteln,
     wit_parser::*,
 };
@@ -427,9 +427,14 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
                 "return ($T_borrow_t) { block.__handle };",
             ),
             (
-                "// An element of a stream, the contents are checked by `$T_read`\n",
+                "// An element of a stream or future, the contents are checked by `$T_read`\n",
                 "$T_block_t $T_from_memory_block($x_own_memory_block_t block)",
                 "return ($T_block_t) { block.__handle };",
+            ),
+            (
+                "// To write it to a stream or future\n",
+                "$x_own_memory_block_t $T_into_memory_block($T_block_t block)",
+                "return ($x_own_memory_block_t) { block.__handle };",
             ),
             (
                 "// Attach (or copy) the contents and check them, end the access with `$w_shm_close`.
@@ -761,8 +766,7 @@ impl InterfaceGenerator<'_> {
     pub(crate) fn typed_function(&self, func: &Function) -> Option<TypedFunction> {
         let state = self.r#gen.shared_memory.as_ref()?;
         let key = self.interface.map(|(_, key)| key);
-        let typed = state.function(self.resolve, key, self.in_import, func);
-        typed.cloned()
+        state.function(self.resolve, key, self.in_import, func)
     }
 
     /// C type of a parameter which is passed in shared memory
@@ -791,23 +795,61 @@ impl InterfaceGenerator<'_> {
                 "// The result is a block containing a `{ty}`"
             );
         }
-        for (param, ty) in func.params.iter().zip(&typed.stream_params) {
+        let mut lines = Vec::new();
+        for (param, ty) in func.params.iter().zip(&typed.async_params) {
             if let Some(ty) = ty {
-                let ty = c_type(state, &world, ty);
-                let name = to_c_ident(&param.name);
-                uwriteln!(
-                    self.src.h_fns,
-                    "// Each element of `{name}` is a block containing a `{ty}`"
-                );
+                async_docs(state, &world, ty, &to_c_ident(&param.name), &mut lines);
             }
         }
-        if let Some(ty) = &typed.stream_result {
-            let ty = c_type(state, &world, ty);
-            uwriteln!(
-                self.src.h_fns,
-                "// Each element of the stream is a block containing a `{ty}`"
-            );
+        match &typed.async_result {
+            Some(AsyncType::Stream(ty)) => lines.push(format!(
+                "Each element of the stream is a block containing a `{}`",
+                c_type(state, &world, ty)
+            )),
+            Some(AsyncType::Future(ty)) => lines.push(format!(
+                "The value of the future is a block containing a `{}`",
+                c_type(state, &world, ty)
+            )),
+            Some(ty) => async_docs(state, &world, ty, "result", &mut lines),
+            None => {}
         }
+        for line in lines {
+            uwriteln!(self.src.h_fns, "// {line}");
+        }
+    }
+}
+
+/// Describes the blocks inside of `value`
+fn async_docs(
+    state: &SharedMemory,
+    world: &str,
+    ty: &AsyncType,
+    value: &str,
+    lines: &mut Vec<String>,
+) {
+    match ty {
+        AsyncType::Stream(ty) => lines.push(format!(
+            "Each element of `{value}` is a block containing a `{}`",
+            c_type(state, world, ty)
+        )),
+        AsyncType::Future(ty) => lines.push(format!(
+            "The value of `{value}` is a block containing a `{}`",
+            c_type(state, world, ty)
+        )),
+        AsyncType::Option(ty) => async_docs(state, world, ty, &format!("{value}.val"), lines),
+        AsyncType::Result(ok, err) => {
+            for (name, ty) in [("ok", ok), ("err", err)] {
+                if let Some(ty) = ty {
+                    async_docs(state, world, ty, &format!("{value}.val.{name}"), lines);
+                }
+            }
+        }
+        AsyncType::Tuple(types) => {
+            for (i, ty) in types.iter().enumerate() {
+                async_docs(state, world, ty, &format!("{value}.f{i}"), lines);
+            }
+        }
+        AsyncType::Other(_) => {}
     }
 }
 

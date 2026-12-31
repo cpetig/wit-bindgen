@@ -12,7 +12,7 @@ use crate::{
 use anyhow::Result;
 use heck::*;
 use std::fmt::Write as _;
-use wit_bindgen_core::shared_memory::{EXCHANGE, SharedMemory, TypedFunction};
+use wit_bindgen_core::shared_memory::{AsyncType, EXCHANGE, SharedMemory, TypedFunction};
 use wit_bindgen_core::{Source, shared_memory, uwrite, uwriteln, wit_parser::*};
 
 /// Formats before writing: `Source` removes spaces at the start of each piece with several lines
@@ -441,6 +441,34 @@ fn record(shm: &SharedMemory, src: &mut Source, id: TypeId, record: &Record, fla
         fields.len()
     );
 }
+/// Expression which converts `value` between the type for the user (`wrap`) and the one with plain
+/// blocks
+fn convert_async(shm: &str, ty: &AsyncType, value: &str, wrap: bool) -> String {
+    let closure = |ty: &AsyncType| format!("|v| {}", convert_async(shm, ty, "v", wrap));
+    match ty {
+        AsyncType::Stream(_) if wrap => format!("{shm}::Stream::new({value})"),
+        AsyncType::Future(_) if wrap => format!("{shm}::Future::new({value})"),
+        AsyncType::Stream(_) | AsyncType::Future(_) => format!("{value}.into_inner()"),
+        AsyncType::Option(ty) => format!("{value}.map({})", closure(ty)),
+        AsyncType::Result(ok, err) => {
+            let mut result = value.to_string();
+            for (method, ty) in [("map", ok), ("map_err", err)] {
+                if let Some(ty) = ty {
+                    let _ = write!(result, ".{method}({})", closure(ty));
+                }
+            }
+            result
+        }
+        AsyncType::Tuple(types) => {
+            let elements: String = (types.iter().enumerate())
+                .map(|(i, ty)| convert_async(shm, ty, &format!("t.{i}"), wrap) + ", ")
+                .collect();
+            format!("{{ let t = {value}; ({elements}) }}")
+        }
+        AsyncType::Other(_) => value.to_string(),
+    }
+}
+
 fn method_name(func: &Function) -> String {
     match func.kind {
         FunctionKind::Constructor(_) => "new".to_string(),
@@ -472,8 +500,7 @@ impl RustWasm {
         func: &Function,
     ) -> Option<TypedFunction> {
         let state = self.shared_memory.as_ref()?;
-        let typed = state.function(resolve, interface, import, func);
-        typed.cloned()
+        state.function(resolve, interface, import, func)
     }
 
     pub(crate) fn finish_shared_memory(&mut self) {
@@ -490,6 +517,32 @@ impl<'a> InterfaceGenerator<'a> {
         let flat = format!("{}::flat", self.r#gen.shared_memory_path());
         let state = self.r#gen.shared_memory.as_ref().unwrap();
         flat_type(state, ty, &flat, &self.path_to_root())
+    }
+
+    /// Type with a `Stream` or `Future` inside
+    fn async_type(&mut self, ty: &AsyncType) -> String {
+        let shm = self.r#gen.shared_memory_path().to_string();
+        let mut case = |ty: &Option<Box<AsyncType>>| match ty {
+            Some(ty) => self.async_type(ty),
+            None => "()".to_string(),
+        };
+        match ty {
+            AsyncType::Stream(ty) => format!("{shm}::Stream<{}>", self.flat_type(ty)),
+            AsyncType::Future(ty) => format!("{shm}::Future<{}>", self.flat_type(ty)),
+            AsyncType::Option(ty) => {
+                format!("::core::option::Option<{}>", self.async_type(ty))
+            }
+            AsyncType::Result(ok, err) => {
+                format!("::core::result::Result<{}, {}>", case(ok), case(err))
+            }
+            AsyncType::Tuple(types) => {
+                let types: String = (types.iter())
+                    .map(|ty| self.async_type(ty) + ", ")
+                    .collect();
+                format!("({types})")
+            }
+            AsyncType::Other(ty) => self.capture(|me| me.print_param_type(ty, true)),
+        }
     }
 
     /// Print into a separate string
@@ -544,10 +597,10 @@ impl<'a> InterfaceGenerator<'a> {
                     args.push(format!("{ident}.as_memory_block()"));
                 }
                 Some(None) => {
-                    if let Some(ty) = &typed.stream_params[i] {
-                        let ty = self.flat_type(ty);
-                        uwrite!(self.src, "{ident}: {shm}::Stream<{ty}>,");
-                        args.push(format!("{ident}.into_inner()"));
+                    if let Some(ty) = &typed.async_params[i] {
+                        args.push(convert_async(&shm, ty, &ident, false));
+                        let ty = self.async_type(ty);
+                        uwrite!(self.src, "{ident}: {ty},");
                         continue;
                     }
                     let ty = self.capture(|me| me.print_param_type(&param.ty, sig.async_));
@@ -571,12 +624,10 @@ impl<'a> InterfaceGenerator<'a> {
             _ => "",
         };
         let call = format!("{path}{wire}({}){await_}", args.join(", "));
-        if let Some(ty) = &typed.stream_result {
-            let ty = self.flat_type(ty);
-            uwriteln!(
-                self.src,
-                "{shm}::Stream<{ty}> {{ {shm}::Stream::new({call}) }}"
-            );
+        if let Some(ty) = &typed.async_result {
+            let result = convert_async(&shm, ty, "returned__", true);
+            let ty = self.async_type(ty);
+            uwriteln!(self.src, "{ty} {{ let returned__ = {call}; {result} }}");
             return;
         }
         match &typed.result {
@@ -619,8 +670,8 @@ impl<'a> InterfaceGenerator<'a> {
             let ident = to_rust_ident(&param.name);
             let ty = match typed.params.get(i) {
                 Some(Some(ty)) => format!("{shm}::Input<'_, {}>", self.flat_type(ty)),
-                Some(None) => match &typed.stream_params[i] {
-                    Some(ty) => format!("{shm}::Stream<{}>", self.flat_type(ty)),
+                Some(None) => match &typed.async_params[i] {
+                    Some(ty) => self.async_type(ty),
                     None => self.capture(|me| me.print_param_type(&param.ty, true)),
                 },
                 None => {
@@ -631,9 +682,9 @@ impl<'a> InterfaceGenerator<'a> {
             uwrite!(self.src, "{ident}: {ty},");
         }
         self.src.push_str(") -> ");
-        if let Some(ty) = &typed.stream_result {
-            let ty = self.flat_type(ty);
-            uwrite!(self.src, "{shm}::Stream<{ty}>");
+        if let Some(ty) = &typed.async_result {
+            let ty = self.async_type(ty);
+            self.src.push_str(&ty);
             return;
         }
         match &typed.result {
@@ -684,18 +735,19 @@ impl<'a> InterfaceGenerator<'a> {
             uwrite!(self.src, "{ident}: {ty},");
             match typed.params.get(i) {
                 Some(Some(_)) => args.push(format!("{shm}::Input::new({ident})")),
-                Some(None) if typed.stream_params[i].is_some() => {
-                    args.push(format!("{shm}::Stream::new({ident})"))
-                }
-                Some(None) => args.push(ident),
+                Some(None) => args.push(match &typed.async_params[i] {
+                    Some(ty) => convert_async(&shm, ty, &ident, true),
+                    None => ident,
+                }),
                 None => args.push(format!("{shm}::Output::new({ident})")),
             }
         }
         self.src.push_str(") -> ");
         self.print_plain_result(func, "T_");
         let call = format!("T_::{}({}){await_}", method_name(func), args.join(", "));
-        if typed.stream_result.is_some() {
-            uwriteln!(self.src, "{{ {call}.into_inner() }}");
+        if let Some(ty) = &typed.async_result {
+            let result = convert_async(&shm, ty, "result__", false);
+            uwriteln!(self.src, "{{ let result__ = {call}; {result} }}");
         } else if typed.result.is_some() {
             // errors of the interface are part of the result, so this is a bug (or a lack of
             // resources) as in the copying case

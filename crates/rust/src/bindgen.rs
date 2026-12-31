@@ -1197,13 +1197,21 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 // Symmetric async exports: the arguments are lifted before the
                 // task is created (by `start_task`), so the task owns them even
                 // before it starts (it can be queued by backpressure), and
-                // dropping it when it is cancelled drops them. Not done for
-                // borrowed handles of imported resources (`handle_decls`), those
-                // stay inside of the task.
+                // dropping it when it is cancelled drops them. Borrowed handles of
+                // imported resources (`handle_decls`) stay inside of the task, as
+                // the arguments refer to local variables: there is nothing to drop.
+                // (Lists of them are created by `prev_src`, then everything stays.)
                 let mut call_operands = operands.clone();
-                if self.r#gen.r#gen.opts.symmetric && *async_ && self.handle_decls.is_empty() {
+                let uses_handle = |code: &str| {
+                    (self.handle_decls.iter())
+                        .filter_map(|decl| decl.strip_prefix("let ")?.strip_suffix(';'))
+                        .any(|name| code.contains(name))
+                };
+                let in_task: Vec<bool> = operands.iter().map(|op| uses_handle(op)).collect();
+                if self.r#gen.r#gen.opts.symmetric && *async_ && !uses_handle(&prev_src) {
                     self.push_str(&mem::take(&mut prev_src));
-                    for operand in call_operands.iter_mut() {
+                    for (operand, _) in (call_operands.iter_mut().zip(in_task)).filter(|(_, i)| !i)
+                    {
                         let param = format!("param{}", self.tmp());
                         uwriteln!(self.src, "let {param} = {operand};");
                         *operand = param;

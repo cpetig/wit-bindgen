@@ -1,0 +1,7 @@
+package example:composition;
+
+let host = new test:host { ... };
+let proxy = new test:proxy { things: host.things, ... };
+let runner = new test:runner { things: host.things, user: proxy.user, ... };
+
+export runner...;

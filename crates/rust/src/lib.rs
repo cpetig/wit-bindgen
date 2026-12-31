@@ -130,6 +130,7 @@ enum RuntimeItem {
     AsI64,
     AsF32,
     AsF64,
+    BorrowedHandles,
     ResourceType,
     BoxType,
 }
@@ -838,6 +839,38 @@ pub fn run_ctors_once() {{
                 self.emit_runtime_as_trait("f64", &["f64"]);
             }
 
+            RuntimeItem::BorrowedHandles => {
+                self.rt_module.insert(RuntimeItem::AllocCrate);
+                self.src.push_str(
+                    r#"
+/// Keeps the handles for a list of borrows until the call is finished. References to them stay
+/// valid while handles are added.
+pub struct BorrowedHandles<T>(core::cell::RefCell<alloc_crate::vec::Vec<*mut T>>);
+
+impl<T> BorrowedHandles<T> {
+    pub fn new() -> Self {
+        Self(core::cell::RefCell::new(alloc_crate::vec::Vec::new()))
+    }
+
+    pub fn add(&self, handle: T) -> &T {
+        let handle = alloc_crate::boxed::Box::into_raw(alloc_crate::boxed::Box::new(handle));
+        self.0.borrow_mut().push(handle);
+        // Safety: only `drop` frees or modifies it
+        unsafe { &*handle }
+    }
+}
+
+impl<T> Drop for BorrowedHandles<T> {
+    fn drop(&mut self) {
+        for handle in self.0.get_mut().drain(..) {
+            // Safety: created by `add`
+            drop(unsafe { alloc_crate::boxed::Box::from_raw(handle) });
+        }
+    }
+}
+"#,
+                );
+            }
             RuntimeItem::ResourceType => {
                 self.src.push_str(&format!(
                     r#"

@@ -57,11 +57,12 @@ impl LanguageMethods for C {
     fn should_fail_verify(
         &self,
         _runner: &Runner,
-        _name: &str,
+        name: &str,
         _config: &crate::config::WitConfig,
         _args: &[String],
     ) -> bool {
-        false
+        // dropping the elements of a list isn't implemented, the generator reports this
+        name == "list-of-borrows.wit-autodrop"
     }
 
     fn codegen_test_variants(&self) -> &[(&str, &[&str])] {

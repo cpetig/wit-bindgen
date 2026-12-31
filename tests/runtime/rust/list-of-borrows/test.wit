@@ -1,0 +1,39 @@
+//@ dependencies = ['host', 'proxy']
+//@ wac = 'compose.wac'
+
+// Lists of borrowed handles, the receiver imports the resource
+package test:list-of-borrows;
+
+interface things {
+  resource thing {
+    constructor(value: u32);
+    value: func() -> u32;
+  }
+}
+
+interface user {
+  use things.{thing};
+  record pair {
+    x: borrow<thing>,
+    y: option<borrow<thing>>,
+  }
+  values: func(things: list<borrow<thing>>, single: borrow<thing>) -> list<u32>;
+  nested: func(things: list<list<borrow<thing>>>, pairs: list<pair>) -> list<u32>;
+  asynchronous: async func(things: list<borrow<thing>>) -> list<u32>;
+}
+
+world host {
+  export things;
+}
+
+world proxy {
+  import things;
+  export user;
+}
+
+world runner {
+  import things;
+  import user;
+
+  export run: async func();
+}

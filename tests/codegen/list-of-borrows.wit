@@ -1,0 +1,22 @@
+// Lists of borrowed handles of a resource which is imported
+package a:b;
+
+interface t {
+    resource r;
+}
+
+interface i {
+    use t.{r};
+    record pair {
+        x: borrow<r>,
+        y: borrow<r>,
+    }
+    f: func(x: list<borrow<r>>) -> u32;
+    nested: func(x: list<list<borrow<r>>>, y: list<pair>, z: list<option<borrow<r>>>, single: borrow<r>);
+    asynchronous: async func(x: list<borrow<r>>, y: option<list<borrow<r>>>, single: borrow<r>) -> string;
+}
+
+world w {
+    import t;
+    export i;
+}

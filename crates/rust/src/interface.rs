@@ -2991,6 +2991,10 @@ unsafe fn call_import(&mut self, _params: Self::ParamsLower, _results: *mut u8) 
         self.path_from_runtime_module(RuntimeItem::ResourceType, "Resource")
     }
 
+    pub fn path_to_borrowed_handles(&mut self) -> String {
+        self.path_from_runtime_module(RuntimeItem::BorrowedHandles, "BorrowedHandles")
+    }
+
     fn path_to_wasm_resource(&mut self) -> String {
         self.path_from_runtime_module(RuntimeItem::ResourceType, "WasmResource")
     }

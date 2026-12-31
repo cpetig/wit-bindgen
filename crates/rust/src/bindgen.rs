@@ -23,6 +23,8 @@ pub(super) struct FunctionBindgen<'a, 'b> {
     pub import_return_pointer_area_size: ArchitectureSize,
     pub import_return_pointer_area_align: Alignment,
     pub handle_decls: Vec<String>,
+    /// Depth (number of blocks) of each loop over a list which contains the current code
+    loops: Vec<usize>,
     /// Symmetric async exports: the code calling `start_task` was generated
     /// (after lifting the arguments), the caller only has to close it.
     pub task_started: bool,
@@ -59,6 +61,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             import_return_pointer_area_size: Default::default(),
             import_return_pointer_area_align: Default::default(),
             handle_decls: Vec::new(),
+            loops: Vec::new(),
             task_started: false,
             lifting_results: false,
             always_owned,
@@ -253,6 +256,9 @@ impl Bindgen for FunctionBindgen<'_, '_> {
     }
 
     fn finish_block(&mut self, operands: &mut Vec<String>) {
+        if self.loops.last() == Some(&self.block_storage.len()) {
+            self.loops.pop();
+        }
         let prev_src = self.block_storage.pop().unwrap();
         let src = mem::replace(&mut self.src, prev_src);
         let expr = match operands.len() {
@@ -484,24 +490,34 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     )
                 } else {
                     let tmp = format!("handle{}", self.tmp());
-                    self.handle_decls.push(format!("let {tmp};"));
                     // symmetric borrows are uncounted, the caller keeps the handle
                     let (wrap, wrap_end, deref) = if self.r#gen.r#gen.opts.symmetric {
                         ("::core::mem::ManuallyDrop::new(", ")", "*")
                     } else {
                         ("", "", "")
                     };
-                    format!(
-                        "{{\n
-                            {tmp} = {wrap}{name}::from_handle({op}{cast}){wrap_end};
+                    let cast = if self.r#gen.r#gen.opts.symmetric {
+                        " as usize"
+                    } else {
+                        " as u32"
+                    };
+                    let handle = format!("{wrap}{name}::from_handle({op}{cast}){wrap_end}");
+                    if self.loops.is_empty() {
+                        self.handle_decls.push(format!("let {tmp};"));
+                        format!(
+                            "{{\n
+                            {tmp} = {handle};
                             &{deref}{tmp}
-                        }}",
-                        cast = if self.r#gen.r#gen.opts.symmetric {
-                            " as usize"
-                        } else {
-                            " as u32"
-                        }
-                    )
+                        }}"
+                        )
+                    } else {
+                        // one variable isn't sufficient, there is a handle for each element
+                        let handles = self.r#gen.path_to_borrowed_handles();
+                        self.handle_decls
+                            .push(format!("let {tmp} = {handles}::new();"));
+                        let deref = if deref.is_empty() { "" } else { "&**" };
+                        format!("{deref}{tmp}.add({handle})")
+                    }
                 };
                 results.push(result);
             }
@@ -1127,7 +1143,13 @@ impl Bindgen for FunctionBindgen<'_, '_> {
 
             Instruction::IterMapValue { .. } => results.push("map_value".to_string()),
 
-            Instruction::IterBasePointer => results.push("base".to_string()),
+            Instruction::IterBasePointer => {
+                let depth = self.block_storage.len();
+                if self.loops.last() != Some(&depth) {
+                    self.loops.push(depth);
+                }
+                results.push("base".to_string())
+            }
 
             Instruction::CallWasm {
                 name,
@@ -1204,7 +1226,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 let mut call_operands = operands.clone();
                 let uses_handle = |code: &str| {
                     (self.handle_decls.iter())
-                        .filter_map(|decl| decl.strip_prefix("let ")?.strip_suffix(';'))
+                        .filter_map(|decl| decl.strip_prefix("let ")?.split([' ', ';']).next())
                         .any(|name| code.contains(name))
                 };
                 let in_task: Vec<bool> = operands.iter().map(|op| uses_handle(op)).collect();

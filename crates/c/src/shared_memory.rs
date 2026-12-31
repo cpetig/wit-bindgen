@@ -19,10 +19,12 @@ use wit_bindgen_core::{
 const HEADER: &str = include_str!("shared_memory.h");
 const SOURCE: &str = include_str!("shared_memory.c");
 
-/// Replaces `$w` (world), `$x` (host interface) and their upper case variants
+/// Replaces `$w` (world), `$x` (host interface), their upper case variants, and `$HANDLE`
 struct Names {
     world: String,
     exchange: String,
+    /// C type of a handle
+    handle: &'static str,
 }
 
 impl Names {
@@ -32,6 +34,7 @@ impl Names {
             .replace("$W", &self.world.to_shouty_snake_case())
             .replace("$x", &self.exchange)
             .replace("$X", &self.exchange.to_shouty_snake_case())
+            .replace("$HANDLE", self.handle)
     }
 }
 
@@ -317,11 +320,11 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
             "
 // A block containing a `$T_t`
 typedef struct $T_block_t {
-  int32_t __handle;
+  $HANDLE __handle;
 } $T_block_t;
 
 typedef struct $T_borrow_t {
-  int32_t __handle;
+  $HANDLE __handle;
 } $T_borrow_t;
 
 ",
@@ -481,6 +484,11 @@ impl C {
         let names = Names {
             world: self.world.to_snake_case(),
             exchange: interface_identifier(key, resolve, false, &self.renamed_interfaces),
+            handle: if self.opts.symmetric {
+                "uint8_t *"
+            } else {
+                "int32_t"
+            },
         };
         let mut types = Types {
             state,

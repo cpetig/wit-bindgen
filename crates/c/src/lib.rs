@@ -217,9 +217,9 @@ impl WorldGenerator for C {
     fn apply_resolve_options(&mut self, resolve: &mut Resolve, world: &mut WorldId) {
         let shared_memory = if self.opts.shared_memory.is_empty() {
             Ok(None)
-        } else if self.opts.symmetric || self.opts.no_helpers {
+        } else if self.opts.no_helpers {
             Err(anyhow::anyhow!(
-                "`--shared-memory` is not implemented for `--symmetric` and needs the helper functions"
+                "`--shared-memory` needs the helper functions (without `--no-helpers`)"
             ))
         } else {
             wit_bindgen_core::shared_memory::apply(&self.opts.shared_memory, resolve, *world)
@@ -3799,7 +3799,11 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
         for (i, (op, (byref, _))) in operands.iter().zip(&self.sig.params).enumerate() {
             let ty = &func.params[i].ty;
             let field = format!("args->arg{i}");
-            uwriteln!(fields, "{} arg{i};", self.r#gen.r#gen.type_name(ty));
+            let field_ty = match self.r#gen.shared_memory_param(func, i) {
+                Some(ty) => ty,
+                None => self.r#gen.r#gen.type_name(ty),
+            };
+            uwriteln!(fields, "{field_ty} arg{i};");
             uwriteln!(store, "{field} = {op};");
             // the same conventions as for the direct call
             let is_option = matches!(

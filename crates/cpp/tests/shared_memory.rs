@@ -153,9 +153,9 @@ fn errors() {
     }
     let mut opts = wit_bindgen_cpp::Opts::default();
     opts.shared_memory = vec!["all".to_string()];
-    opts.symmetric = true;
+    opts.split_interfaces = true;
     let error = generate(opts.build(None), SHM, &plain).err().unwrap();
-    assert!(error.contains("--symmetric"), "{error}");
+    assert!(error.contains("--split-interfaces"), "{error}");
 }
 
 fn write(files: &Files, dir: &Path) {
@@ -221,6 +221,60 @@ fn compile_for_wasm() {
             .args(warnings)
             .arg("/dev/null"));
     }
+}
+
+/// The native variant: handles are pointers, but the layout of the data doesn't change. The calls
+/// are tested by the `typed` example of <https://github.com/cpetig/wasm-shm-test>.
+#[test]
+fn compile_symmetric() {
+    if Command::new("clang++").arg("--version").output().is_err() {
+        eprintln!("skipped: there is no clang++");
+        return;
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime = manifest.join("../symmetric_executor");
+    let flags = [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-fPIC",
+        "-c",
+    ];
+    for (name, async_api) in [
+        ("task", wit_bindgen_cpp::AsyncApi::default()),
+        ("future", wit_bindgen_cpp::AsyncApi::Future),
+    ] {
+        let mut opts = wit_bindgen_cpp::Opts::default();
+        opts.shared_memory = vec!["all".to_string()];
+        opts.symmetric = true;
+        opts.async_api = async_api;
+        let dir = temp_dir(&format!("shared_memory_symmetric_{name}"));
+        write(&generate(opts.build(None), SHM, WIT).unwrap(), &dir);
+        run(Command::new("clang++")
+            .arg("-std=c++20")
+            .args(flags)
+            .arg("-I")
+            .arg(manifest.join("test_headers"))
+            .arg("-I")
+            .arg(runtime.join("cpp-client"))
+            .arg(dir.join("w.cpp"))
+            .arg("-o")
+            .arg(dir.join("w.o")));
+    }
+    let opts = wit_bindgen_c::Opts {
+        symmetric: true,
+        ..c_opts("all")
+    };
+    let dir = temp_dir("shared_memory_symmetric_c");
+    write(&generate(opts.build(), SHM, WIT).unwrap(), &dir);
+    run(Command::new("clang")
+        .args(flags)
+        .arg("-I")
+        .arg(runtime.join("c-client"))
+        .arg(dir.join("w.c"))
+        .arg("-o")
+        .arg(dir.join("w.o")));
 }
 
 /// Damaged blocks, see `fuzz.cpp`. The runtime of C++ and C is compiled natively.

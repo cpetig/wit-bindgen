@@ -113,7 +113,7 @@ static $w_shm_status_t $w_shm_attach($x_borrow_memory_block_t block, $x_attach_o
       return status;
     }
     $x_memory_area_t storage;
-    storage.addr.__handle = (int32_t) (previous * page);
+    storage.addr.__handle = ($HANDLE) (previous * page);
     storage.size = (uint32_t) (pages * page);
     status = $w_shm_host_add_storage(&storage);
     if (status == $W_SHM_OK) {
@@ -162,12 +162,12 @@ static $w_shm_status_t $w_shm_read($x_borrow_memory_block_t block, $w_shm_reader
     if (reader->copy == NULL) {
       return $W_SHM_HOST_ERROR($X_ERROR_NO_STORAGE);
     }
-    area.addr.__handle = (int32_t) (uintptr_t) reader->copy;
+    area.addr.__handle = ($HANDLE) (uintptr_t) reader->copy;
     area.size = layout.valid;
     status = $w_shm_host_read(block, &area);
   }
   if (status == $W_SHM_OK) {
-    const uint8_t *start = (const uint8_t *) (uintptr_t) (uint32_t) area.addr.__handle;
+    const uint8_t *start = (const uint8_t *) (uintptr_t) area.addr.__handle;
     $w_shm_checker_t checker;
     if (area.size >= size && (uintptr_t) start % align == 0) {
       checker.end = start + area.size;
@@ -242,7 +242,7 @@ static $w_shm_status_t $w_shm_create($w_shm_writer_t *writer, $x_borrow_memory_b
   if (status != $W_SHM_OK) {
     return status;
   }
-  writer->start = (uint8_t *) (uintptr_t) (uint32_t) area.addr.__handle;
+  writer->start = (uint8_t *) (uintptr_t) area.addr.__handle;
   writer->size = area.size;
   *value = $w_shm_reserve(writer, 1, size, align);
   if (*value == NULL) {

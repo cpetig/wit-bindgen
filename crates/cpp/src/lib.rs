@@ -1139,9 +1139,9 @@ impl WorldGenerator for Cpp {
     fn apply_resolve_options(&mut self, resolve: &mut Resolve, world: &mut WorldId) {
         let shared_memory = if self.opts.shared_memory.is_empty() {
             Ok(None)
-        } else if self.opts.symmetric || self.opts.split_interfaces {
+        } else if self.opts.split_interfaces {
             Err(anyhow::anyhow!(
-                "`--shared-memory` is not implemented for `--symmetric` and `--split-interfaces`"
+                "`--shared-memory` is not implemented for `--split-interfaces`"
             ))
         } else {
             wit_bindgen_core::shared_memory::apply(&self.opts.shared_memory, resolve, *world)
@@ -5178,18 +5178,25 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                     // the event is null if the call has completed already,
                     // the rest of the function lifts the results (closed by
                     // `Return`)
+                    let shared_memory = self.r#gen.shared_memory_result(&wit_func, self.variant);
                     let result_type = match &wit_func.result {
+                        _ if shared_memory.is_some() => shared_memory.clone().unwrap(),
                         Some(ty) => {
                             self.r#gen
                                 .type_name(ty, &self.namespace, Flavor::Result(self.variant))
                         }
                         None => "void".to_string(),
                     };
-                    let keep = self
+                    let mut keep = self
                         .async_keep_alive
                         .iter()
                         .map(|name| format!(", _keep_{name} = {name}"))
                         .collect::<String>();
+                    if shared_memory.is_some() {
+                        // the buffer for the result, a reference
+                        let buffer = to_c_ident(&wit_func.params.last().unwrap().name);
+                        keep.push_str(&format!(", &{buffer}"));
+                    }
                     uwriteln!(
                         self.src,
                         "return wit::detail::import_future<{result_type}>(ret, [={keep}]() mutable -> {result_type} {{"
@@ -5261,7 +5268,15 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                                 self.src,
                                 "return wit::detail::export_future(std::move(task{task_ret}), [=](auto&& ret{ret}) mutable {{"
                             );
-                            results.push(format!("ret{ret}"));
+                            results.push(if self.r#gen.shared_memory_receive(func).is_some() {
+                                let reply = self
+                                    .r#gen
+                                    .shared_memory_reply(func, format!("std::move(ret{ret})"));
+                                uwriteln!(self.src, "auto reply{ret} = {reply};");
+                                format!("reply{ret}")
+                            } else {
+                                format!("ret{ret}")
+                            });
                         } else {
                             uwriteln!(
                                 self.src,
@@ -5332,6 +5347,7 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                     0 => uwriteln!(self.src, "}});"),
                     _ => {
                         assert!(*amt == operands.len() && *amt == 1);
+                        self.receive_shared_memory(operands);
                         // no std::move of locals in return (copy elision)
                         let value = if operands[0].starts_with("std::move(")
                             && !operands[0].contains('.')
@@ -5350,6 +5366,7 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
             {
                 // the import is a coroutine, the results were read from the
                 // return area after the call completed
+                self.receive_shared_memory(operands);
                 match amt {
                     0 => uwriteln!(self.src, "co_return;"),
                     _ => {

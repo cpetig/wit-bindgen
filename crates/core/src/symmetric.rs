@@ -48,7 +48,7 @@ fn needs_dealloc2(resolve: &Resolve, tp: &Type) -> bool {
             TypeDefKind::Future(_) => false,
             TypeDefKind::Stream(_) => false,
             TypeDefKind::Type(tp) => needs_dealloc2(resolve, tp),
-            TypeDefKind::Unknown => false,
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => false,
             TypeDefKind::FixedLengthList(ty, _) => needs_dealloc2(resolve, ty),
             TypeDefKind::Map(_, _) => true,
         },
@@ -116,7 +116,7 @@ fn has_non_canonical_list2(resolve: &Resolve, ty: &Type, maybe: bool) -> bool {
             }
             TypeDefKind::Future(_) | TypeDefKind::Stream(_) => false,
             TypeDefKind::Type(ty) => has_non_canonical_list2(resolve, ty, maybe),
-            TypeDefKind::Unknown => false,
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => false,
             TypeDefKind::FixedLengthList(ty, _) => has_non_canonical_list2(resolve, ty, maybe),
             // like a list of tuples
             TypeDefKind::Map(key, value) => {
@@ -188,7 +188,7 @@ fn has_non_canonical_list_rust2(resolve: &Resolve, ty: &Type) -> bool {
             TypeDefKind::List(_ty) => true,
             TypeDefKind::Future(_) | TypeDefKind::Stream(_) => false,
             TypeDefKind::Type(ty) => has_non_canonical_list_rust2(resolve, ty),
-            TypeDefKind::Unknown => false,
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => false,
             TypeDefKind::FixedLengthList(ty, _) => has_non_canonical_list_rust2(resolve, ty),
             TypeDefKind::Map(_, _) => true,
         },
@@ -330,7 +330,7 @@ fn add_type(
                 add_type2(resolve, world, &key, &format!("{name}-key"), iface_map);
                 add_type2(resolve, world, &value, &format!("{name}-value"), iface_map);
             }
-            TypeDefKind::Unknown => todo!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => todo!(),
         }
         let interface = &mut resolve.interfaces[iface];
         interface.types.insert(name.into(), id);

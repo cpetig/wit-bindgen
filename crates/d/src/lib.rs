@@ -985,7 +985,7 @@ impl<'a> DInterfaceGenerator<'a> {
                             Cow::Owned(format!("{}[{size}]", self.type_name(ty, from_module_fqn)))
                         }
                         TypeDefKind::Map(_, _) => todo!("type_name of `map`"),
-                        TypeDefKind::Unknown => unimplemented!(),
+                        TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unimplemented!(),
                         unhandled => {
                             panic!(
                                 "Encountered unexpected `type_name` invocation of ownerless typedef: {unhandled:?}."

@@ -5,13 +5,17 @@
 //! depend on the types. This module adds a struct for each type and typed functions for each
 //! parameter and result. Calling a function of the runtime with a pointer to a different
 //! function type would be undefined (and traps in wasm), so `T_fill` passes the typed one along.
+//!
+//! The generated function for an import doesn't repeat the call by itself if the buffer is too small (as
+//! in Rust and C++), because an async one returns before the result is known. `T_receive` is the condition of a
+//! loop instead.
 
 use crate::{C, Enabled, InterfaceGenerator, interface_identifier, to_c_ident};
 use heck::*;
 use indexmap::IndexSet;
 use std::fmt::Write as _;
 use wit_bindgen_core::{
-    shared_memory::{AsyncType, EXCHANGE, PUB_SUB, SharedMemory, TypedFunction},
+    shared_memory::{EXCHANGE, LeasedType, PUB_SUB, SharedMemory, TypedFunction},
     uwriteln,
     wit_parser::*,
 };
@@ -43,7 +47,7 @@ const TOPIC_TYPE: &str = "
 // Publishes values to any number of subscribers, without copying them. To offer it to other
 // components define a function returning a stream in WIT, which returns `$T_topic_subscribe`.
 // To publish a value: `$T_topic_allocate`, `$T_create`, fill in the value,
-// `$T_publish`, drop the buffer, and then `$T_topic_send`.
+// `$T_complete`, and then `$T_topic_send`.
 typedef struct $T_topic_t {
   $p_own_publisher_t publisher;
 } $T_topic_t;
@@ -71,7 +75,7 @@ const TOPIC: &[(&str, &str, &str)] = &[
 // subscriber, then the oldest one is lost for each new one. So 1 means: only the latest.
 // Each element is a block containing a `$T_t`.
 ",
-        "$p_stream_own_memory_block_t $T_topic_subscribe($T_topic_t topic, uint32_t queue)",
+        "$p_stream_own_lease_t $T_topic_subscribe($T_topic_t topic, uint32_t queue)",
         "return $p_method_publisher_get_stream($p_borrow_publisher(topic.publisher), queue);",
     ),
     (
@@ -81,12 +85,18 @@ const TOPIC: &[(&str, &str, &str)] = &[
         "return $p_method_publisher_allocate($p_borrow_publisher(topic.publisher), buffer);",
     ),
     (
-        "// Send a block to all subscribers, this can also be an existing one, for example from a different
-// topic. The block is dropped. This doesn't wait for subscribers to read, but the call can be delayed like any
-// other: `result` has to stay valid until the subtask returned, check it with `$T_topic_sent`.
+        "// Send a value to all subscribers, this takes over its memory. This doesn't wait for subscribers to read, but
+// the call can be delayed like any other: `result` has to stay valid until the subtask returned,
+// check it with `$T_topic_sent`.
 ",
-        "$w_subtask_status_t $T_topic_send($T_topic_t topic, $T_block_t block, $p_result_void_error_t *result)",
-        "return $p_method_publisher_publish($p_borrow_publisher(topic.publisher), ($x_own_memory_block_t) { block.__handle }, result);",
+        "$w_subtask_status_t $T_topic_send($T_topic_t topic, $T_owned_t value, $p_result_void_error_t *result)",
+        "return $p_method_publisher_publish($p_borrow_publisher(topic.publisher), ($x_own_memory_block_t) { value.__handle }, result);",
+    ),
+    (
+        "// Send existing data, for example from a different topic, without copying it. The block is dropped.
+",
+        "$w_subtask_status_t $T_topic_forward($T_topic_t topic, $T_block_t block)",
+        "return $p_method_publisher_forward($p_borrow_publisher(topic.publisher), ($x_own_lease_t) { block.__handle });",
     ),
     (
         "",
@@ -413,13 +423,13 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
             (
                 "// Not copying the contents: keep an argument after the call, or pass it on\n",
                 "$T_block_t $T_clone($T_borrow_t block)",
-                "$T_block_t result = { $x_method_memory_block_clone(($x_borrow_memory_block_t) { block.__handle }).__handle };
+                "$T_block_t result = { $x_method_lease_clone(($x_borrow_lease_t) { block.__handle }).__handle };
   return result;",
             ),
             (
                 "",
                 "void $T_drop($T_block_t block)",
-                "$x_memory_block_drop_own(($x_own_memory_block_t) { block.__handle });",
+                "$x_lease_drop_own(($x_own_lease_t) { block.__handle });",
             ),
             (
                 "",
@@ -427,26 +437,34 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
                 "return ($T_borrow_t) { block.__handle };",
             ),
             (
-                "// An element of a stream or future, the contents are checked by `$T_read`\n",
-                "$T_block_t $T_from_memory_block($x_own_memory_block_t block)",
-                "return ($T_block_t) { block.__handle };",
+                "// An element of a stream or future, or a borrowed result. The contents are checked by `$T_read`.\n",
+                "$T_block_t $T_from_lease($x_own_lease_t lease)",
+                "return ($T_block_t) { lease.__handle };",
             ),
             (
                 "// To write it to a stream or future\n",
-                "$x_own_memory_block_t $T_into_memory_block($T_block_t block)",
-                "return ($x_own_memory_block_t) { block.__handle };",
+                "$x_own_lease_t $T_into_lease($T_block_t block)",
+                "return ($x_own_lease_t) { block.__handle };",
             ),
             (
                 "// Attach (or copy) the contents and check them, end the access with `$w_shm_close`.
 // There is nothing to close after an error.\n",
                 "$w_shm_status_t $T_read($T_borrow_t block, $w_shm_reader_t *reader, const $T_t **value)",
                 "const void *start;
-  $w_shm_status_t status = $w_shm_read(($x_borrow_memory_block_t) { block.__handle }, reader, &start, sizeof($T_t), _Alignof($T_t), $CHECK, $T_schema, sizeof($T_schema));
+  $w_shm_status_t status = $w_shm_read(block.__handle, true, reader, &start, sizeof($T_t), _Alignof($T_t), $CHECK, $T_schema, sizeof($T_schema));
   *value = (const $T_t *) start;
   return status;",
             ),
             (
-                "// Start to write a value to the buffer, end this with `$T_publish`\n",
+                "",
+                "$w_shm_status_t $T_read_owned($T_owned_t owned, $w_shm_reader_t *reader, const $T_t **value)",
+                "const void *start;
+  $w_shm_status_t status = $w_shm_read(owned.__handle, false, reader, &start, sizeof($T_t), _Alignof($T_t), $CHECK, $T_schema, sizeof($T_schema));
+  *value = (const $T_t *) start;
+  return status;",
+            ),
+            (
+                "// Start to write a value to the buffer, end this with `$T_publish` or `$T_complete`\n",
                 "$w_shm_status_t $T_create($w_shm_writer_t *writer, $x_borrow_memory_block_t buffer, $T_t **value)",
                 "void *start;
   $w_shm_status_t status = $w_shm_create(writer, buffer, &start, sizeof($T_t), _Alignof($T_t));
@@ -456,33 +474,77 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
             (
                 "// The buffer can be used again once the block (and all of its clones) is dropped\n",
                 "$w_shm_status_t $T_publish($w_shm_writer_t *writer, $T_block_t *block)",
-                "$x_own_memory_block_t lease = { 0 };
+                "$x_own_lease_t lease = { 0 };
   $w_shm_status_t status = $w_shm_publish(writer, $T_schema, sizeof($T_schema), &lease);
   block->__handle = lease.__handle;
   return status;",
             ),
             (
-                "// The result of an imported function which got this buffer. `required` is the sufficient size
-// after $W_SHM_OVERFLOW, it can be NULL.\n",
-                "$w_shm_status_t $T_receive($x_borrow_memory_block_t buffer, const $x_returned_t *returned, $T_block_t *block, uint32_t *required)",
-                "$x_own_memory_block_t result = { 0 };
-  $w_shm_status_t status = $w_shm_receive(buffer, returned, &result, required);
-  block->__handle = result.__handle;
+                "// The value takes over the buffer given to `$T_create`, this drops it after an error\n",
+                "$w_shm_status_t $T_complete($w_shm_writer_t *writer, $x_own_memory_block_t buffer, $T_owned_t *value)",
+                "$w_shm_status_t status = $w_shm_finish(writer, $T_schema, sizeof($T_schema));
+  if (status != $W_SHM_OK) {
+    $x_memory_block_drop_own(buffer);
+    buffer.__handle = 0;
+  }
+  value->__handle = buffer.__handle;
   return status;",
             ),
             (
-                "// The result of an exported function. If the buffer of the caller is too small `fill` is called
-// again with larger ones, so it should only write the value and do nothing else. It
-// returns false to give up. `ret` isn't changed after an error.\n",
-                "$w_shm_status_t $T_fill($x_borrow_memory_block_t buffer, bool (*fill)($w_shm_writer_t *writer, $T_t *value, void *context), void *context, $x_returned_t *ret)",
+                "// Create a value in this buffer. If it is too small `fill` is called again with larger ones, so it
+// should only write the value and do nothing else. It returns false to give up. There is
+// no value after an error.\n",
+                "$w_shm_status_t $T_fill($x_own_memory_block_t buffer, bool (*fill)($w_shm_writer_t *writer, $T_t *value, void *context), void *context, $T_owned_t *value)",
                 "$T_fill_context_t typed = { fill, context };
-  return $w_shm_reply(buffer, sizeof($T_t), _Alignof($T_t), $T_schema, sizeof($T_schema), $T_fill_typed, &typed, ret);",
+  $x_own_memory_block_t result = { 0 };
+  $w_shm_status_t status = $w_shm_fill(buffer, sizeof($T_t), _Alignof($T_t), $T_schema, sizeof($T_schema), $T_fill_typed, &typed, &result);
+  value->__handle = result.__handle;
+  return status;",
             ),
             (
-                "// Return an existing block as the result of an exported function\n",
-                "void $T_forward($T_block_t block, $x_returned_t *ret)",
-                "ret->tag = $X_RETURNED_OTHER;
-  ret->val.other.__handle = block.__handle;",
+                "// The result of an exported function, this can be any value\n",
+                "void $T_return($T_owned_t value, $x_returned_t *ret)",
+                "ret->is_err = false;
+  ret->val.ok.__handle = value.__handle;",
+            ),
+            (
+                "// The result of an imported function. If this returns true the buffer was too small and the call didn't
+// happen, so repeat it with the next buffer of the pool:
+// `do function(.., $w_shm_pool_take(&pool), &returned); while ($T_receive(&pool, &returned, &value, &status));`\n",
+                "bool $T_receive($w_shm_pool_t *pool, $x_returned_t *returned, $T_owned_t *value, $w_shm_status_t *status)",
+                "$x_own_memory_block_t result = { 0 };
+  bool repeat = $w_shm_receive(pool, returned, &result, status);
+  value->__handle = result.__handle;
+  return repeat;",
+            ),
+            (
+                "// Share the value, for example to pass it to another function. Its memory can be used for something
+// else after the last lease is dropped, `$w_shm_pool_take` takes care of this.\n",
+                "$w_shm_status_t $T_lease($T_owned_t value, $T_block_t *block)",
+                "$x_own_lease_t lease = { 0 };
+  $w_shm_status_t status = $w_shm_host_lease(($x_borrow_memory_block_t) { value.__handle }, &lease);
+  block->__handle = lease.__handle;
+  return status;",
+            ),
+            (
+                "// Keep the memory for other results\n",
+                "void $T_recycle($T_owned_t value, $w_shm_pool_t *pool)",
+                "$w_shm_pool_put(pool, ($x_own_memory_block_t) { value.__handle });",
+            ),
+            (
+                "",
+                "void $T_drop_owned($T_owned_t value)",
+                "$x_memory_block_drop_own(($x_own_memory_block_t) { value.__handle });",
+            ),
+            (
+                "// The result of a function which can't be repeated, the contents are checked by `$T_read_owned`\n",
+                "$T_owned_t $T_from_memory_block($x_own_memory_block_t block)",
+                "return ($T_owned_t) { block.__handle };",
+            ),
+            (
+                "",
+                "$x_own_memory_block_t $T_into_memory_block($T_owned_t value)",
+                "return ($x_own_memory_block_t) { value.__handle };",
             ),
         ];
         if self.drop_borrow {
@@ -495,13 +557,13 @@ static bool {prefix}_check({world}_shm_checker_t *checker, const uint8_t *p) {{
                         "// Required for each argument of an exported function\n"
                     },
                     "void $T_drop_borrow($T_borrow_t block)",
-                    "$x_memory_block_drop_borrow(($x_borrow_memory_block_t) { block.__handle });",
+                    "$x_lease_drop_borrow(($x_borrow_lease_t) { block.__handle });",
                 ),
             );
         }
         let mut header = expand(
             "
-// A block containing a `$T_t`
+// A lease of a block containing a `$T_t`
 typedef struct $T_block_t {
   $HANDLE __handle;
 } $T_block_t;
@@ -509,6 +571,11 @@ typedef struct $T_block_t {
 typedef struct $T_borrow_t {
   $HANDLE __handle;
 } $T_borrow_t;
+
+// A `$T_t` together with the memory it is in
+typedef struct $T_owned_t {
+  $HANDLE __handle;
+} $T_owned_t;
 
 ",
         );
@@ -634,9 +701,9 @@ fn host_functions(sig_flattening: bool) -> String {
         (
             "lease",
             "$x_method_memory_block_lease",
-            "$x_borrow_memory_block_t block, $x_own_memory_block_t *ret",
+            "$x_borrow_memory_block_t block, $x_own_lease_t *ret",
             "block",
-            Some("$x_result_own_memory_block_error_t"),
+            Some("$x_result_own_lease_error_t"),
         ),
         (
             "detach_checked",
@@ -650,6 +717,27 @@ fn host_functions(sig_flattening: bool) -> String {
             "$x_method_memory_block_read",
             "$x_borrow_memory_block_t block, $x_memory_area_t *area",
             "block, area",
+            None,
+        ),
+        (
+            "clear",
+            "$x_method_memory_block_clear",
+            "$x_borrow_memory_block_t block",
+            "block",
+            None,
+        ),
+        (
+            "attach_lease",
+            "$x_method_lease_attach",
+            "$x_borrow_lease_t lease, $x_memory_area_t *ret",
+            "lease",
+            Some("$x_result_memory_area_error_t"),
+        ),
+        (
+            "read_lease",
+            "$x_method_lease_read",
+            "$x_borrow_lease_t lease, $x_memory_area_t *area",
+            "lease, area",
             None,
         ),
     ] {
@@ -792,25 +880,29 @@ impl InterfaceGenerator<'_> {
             let ty = c_type(state, &world, ty);
             uwriteln!(
                 self.src.h_fns,
-                "// The result is a block containing a `{ty}`"
+                "// The result is a block containing a `{ty}`, in exchange for `result_buffer`"
             );
         }
         let mut lines = Vec::new();
-        for (param, ty) in func.params.iter().zip(&typed.async_params) {
+        for (param, ty) in func.params.iter().zip(&typed.leased_params) {
             if let Some(ty) = ty {
-                async_docs(state, &world, ty, &to_c_ident(&param.name), &mut lines);
+                leased_docs(state, &world, ty, &to_c_ident(&param.name), &mut lines);
             }
         }
-        match &typed.async_result {
-            Some(AsyncType::Stream(ty)) => lines.push(format!(
+        match &typed.leased_result {
+            Some(LeasedType::Stream(ty)) => lines.push(format!(
                 "Each element of the stream is a block containing a `{}`",
                 c_type(state, &world, ty)
             )),
-            Some(AsyncType::Future(ty)) => lines.push(format!(
+            Some(LeasedType::Future(ty)) => lines.push(format!(
                 "The value of the future is a block containing a `{}`",
                 c_type(state, &world, ty)
             )),
-            Some(ty) => async_docs(state, &world, ty, "result", &mut lines),
+            Some(LeasedType::Borrowed(ty)) => lines.push(format!(
+                "The result is a lease of a `{}`, drop it before the resource",
+                c_type(state, &world, ty)
+            )),
+            Some(ty) => leased_docs(state, &world, ty, "result", &mut lines),
             None => {}
         }
         for line in lines {
@@ -820,36 +912,40 @@ impl InterfaceGenerator<'_> {
 }
 
 /// Describes the blocks inside of `value`
-fn async_docs(
+fn leased_docs(
     state: &SharedMemory,
     world: &str,
-    ty: &AsyncType,
+    ty: &LeasedType,
     value: &str,
     lines: &mut Vec<String>,
 ) {
     match ty {
-        AsyncType::Stream(ty) => lines.push(format!(
+        LeasedType::Stream(ty) => lines.push(format!(
             "Each element of `{value}` is a block containing a `{}`",
             c_type(state, world, ty)
         )),
-        AsyncType::Future(ty) => lines.push(format!(
+        LeasedType::Future(ty) => lines.push(format!(
             "The value of `{value}` is a block containing a `{}`",
             c_type(state, world, ty)
         )),
-        AsyncType::Option(ty) => async_docs(state, world, ty, &format!("{value}.val"), lines),
-        AsyncType::Result(ok, err) => {
+        LeasedType::Borrowed(ty) => lines.push(format!(
+            "`{value}` is a lease of a `{}`, drop it before the resource",
+            c_type(state, world, ty)
+        )),
+        LeasedType::Option(ty) => leased_docs(state, world, ty, &format!("{value}.val"), lines),
+        LeasedType::Result(ok, err) => {
             for (name, ty) in [("ok", ok), ("err", err)] {
                 if let Some(ty) = ty {
-                    async_docs(state, world, ty, &format!("{value}.val.{name}"), lines);
+                    leased_docs(state, world, ty, &format!("{value}.val.{name}"), lines);
                 }
             }
         }
-        AsyncType::Tuple(types) => {
+        LeasedType::Tuple(types) => {
             for (i, ty) in types.iter().enumerate() {
-                async_docs(state, world, ty, &format!("{value}.f{i}"), lines);
+                leased_docs(state, world, ty, &format!("{value}.f{i}"), lines);
             }
         }
-        AsyncType::Other(_) => {}
+        LeasedType::Other(_) => {}
     }
 }
 

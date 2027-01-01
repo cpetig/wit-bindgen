@@ -266,7 +266,7 @@ impl Types {
                 info |= self.type_info(resolve, value);
                 info.has_list = true;
             }
-            TypeDefKind::Unknown => unreachable!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
         }
         let prev = self.type_info.insert(ty, info);
         assert!(prev.is_none());
@@ -313,6 +313,10 @@ impl Types {
             (TypeDefKind::Type(a), _) => self.type_id_equal_to_type(resolve, b, a, may_alias),
             (_, TypeDefKind::Type(b)) => self.type_id_equal_to_type(resolve, a, b, may_alias),
 
+            (TypeDefKind::Borrow(a), TypeDefKind::Borrow(b)) => {
+                self.types_equal(resolve, a, b, may_alias)
+            }
+            (TypeDefKind::Borrow(_), _) => false,
             (TypeDefKind::Record(ra), TypeDefKind::Record(rb)) => {
                 may_alias(a)
                     && may_alias(b)

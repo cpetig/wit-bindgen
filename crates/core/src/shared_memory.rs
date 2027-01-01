@@ -1,29 +1,43 @@
 //! Pass values in shared memory blocks instead of copying them between linear memories.
 //!
 //! This is the language independent part of the `shared_memory` option of the generators. For the
-//! selected functions every parameter containing a `list` or `string` becomes a
-//! `borrow<memory-block>`. A result containing one is written into a buffer lent by the caller as
-//! the last argument, or the callee returns a different block, or the required size if it doesn't
-//! fit (see `returned` in the WIT):
+//! selected functions every parameter containing a `list` or `string` becomes a `borrow<lease>`: read
+//! access to a block of the caller. For a result containing one the caller hands over an
+//! empty block as the last argument, and the callee returns a block with the result. This can be any block:
+//! the callee can keep the one of the caller for a later call.
 //!
 //! ```wit
 //! process: func(readings: list<reading>, limit: u32) -> list<string>;
 //! // becomes
-//! process: func(readings: borrow<memory-block>, limit: u32,
-//!     result-buffer: borrow<memory-block>) -> returned;
+//! process: func(readings: borrow<lease>, limit: u32, result-buffer: memory-block)
+//!     -> result<memory-block, overflow>;
+//! ```
+//!
+//! `overflow` returns an unused block with the size which would be sufficient, before the callee does
+//! anything else. So the generated caller can repeat the call with a larger block. This isn't possible for
+//! functions which take ownership of a handle, stream or future: these return just a `memory-block`
+//! (see [`TypedFunction::repeatable`]).
+//!
+//! A method returning `borrow<T>` doesn't create a new value, it provides read access to one which belongs
+//! to the resource. So there is no need for a block of the caller:
+//!
+//! ```wit
+//! latest: func() -> borrow<list<f32>>;
+//! // becomes
+//! latest: func() -> lease;
 //! ```
 //!
 //! A parameter or result of type `stream<T>`, with a `T` containing a `list` or `string`, becomes a
-//! `stream<memory-block>`. Each element is a block of its own, so several subscribers can share it:
+//! `stream<lease>`. Each element is a block of its own, so several subscribers can share it:
 //!
 //! ```wit
 //! subscribe: func() -> stream<list<reading>>;
 //! // becomes
-//! subscribe: func() -> stream<memory-block>;
+//! subscribe: func() -> stream<lease>;
 //! ```
 //!
-//! The same applies to a `future<T>`, and if they are a part of an `option`, `result` or `tuple` which
-//! doesn't need memory itself.
+//! The same applies to a `future<T>`, and if they (or `borrow<T>`) are a part of an `option`, `result` or
+//! `tuple` which doesn't need memory itself.
 //!
 //! The generators for Rust, C and C++ print types and functions on top of the changed
 //! signatures, see the module of the same name in each of them.
@@ -43,7 +57,7 @@ use heck::*;
 use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
 
-/// The host interface providing `memory-block`
+/// The host interface providing `memory-block` and `lease`
 pub const EXCHANGE: &str = "test:shm/exchange";
 /// Optional: a component managing a pool of blocks and sending them to several subscribers. If a world
 /// imports this the generators for C++ and C add a typed `Topic` to it.
@@ -54,6 +68,7 @@ const ROOT: &str = "$root";
 const ROOT_IMPORT: &str = "import $root";
 const ROOT_EXPORT: &str = "export $root";
 const BLOCK: &str = "memory-block";
+const LEASE: &str = "lease";
 const RETURNED: &str = "returned";
 /// The crate `flat` has a separate type for each size
 const MAX_TUPLE: usize = 16;
@@ -63,64 +78,85 @@ const MAX_FIXED: u32 = 1 << 20;
 /// Original types of a function which uses shared memory
 #[derive(Clone)]
 pub struct TypedFunction {
-    /// `Some` for each parameter passed in a memory block (without the result buffer)
+    /// `Some` for each parameter passed in a memory block (without the block for the result)
     pub params: Vec<Option<Type>>,
+    /// `Some` if the callee creates the result in a block, which then belongs to the caller
     pub result: Option<Type>,
-    /// `Some` for each parameter with a `stream` or `future` of memory blocks
-    pub async_params: Vec<Option<AsyncType>>,
-    pub async_result: Option<AsyncType>,
+    /// `Some` for each parameter with a `stream` or `future` of leases
+    pub leased_params: Vec<Option<LeasedType>>,
+    /// The same for the result, this also includes borrowed values
+    pub leased_result: Option<LeasedType>,
+    /// Can the caller repeat the call with a larger block for the result? No if it takes ownership of
+    /// an argument, these are gone after the call.
+    pub repeatable: bool,
 }
 
-/// A type which contains a `stream` or `future` of memory blocks
+/// A type which contains leases, or a `stream` or `future` of them
 #[derive(Clone)]
-pub enum AsyncType {
+pub enum LeasedType {
     /// Each element of the stream is a block containing this type
     Stream(Type),
     /// The value is a block containing this type
     Future(Type),
-    Option(Box<AsyncType>),
-    Result(Option<Box<AsyncType>>, Option<Box<AsyncType>>),
-    Tuple(Vec<AsyncType>),
+    /// The value is a block containing this type, which belongs to the resource of this method
+    Borrowed(Type),
+    Option(Box<LeasedType>),
+    Result(Option<Box<LeasedType>>, Option<Box<LeasedType>>),
+    Tuple(Vec<LeasedType>),
     /// Not affected
     Other(Type),
 }
 
-impl AsyncType {
-    /// The contents of the blocks
-    fn contents<'a>(&'a self, streams: bool, futures: bool, out: &mut Vec<&'a Type>) {
+impl LeasedType {
+    /// The contents of the block, or of each block of a stream
+    fn contents(&self) -> Option<&Type> {
         match self {
-            AsyncType::Stream(ty) if streams => out.push(ty),
-            AsyncType::Future(ty) if futures => out.push(ty),
-            AsyncType::Stream(_) | AsyncType::Future(_) | AsyncType::Other(_) => {}
-            AsyncType::Option(ty) => ty.contents(streams, futures, out),
-            AsyncType::Result(ok, err) => {
-                let cases = ok.iter().chain(err);
-                cases.for_each(|ty| ty.contents(streams, futures, out));
-            }
-            AsyncType::Tuple(types) => {
-                (types.iter()).for_each(|ty| ty.contents(streams, futures, out));
-            }
+            LeasedType::Stream(ty) | LeasedType::Future(ty) | LeasedType::Borrowed(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// Does it contain a stream or future?
+    pub fn is_async(&self) -> bool {
+        let mut result = false;
+        self.visit(&mut |ty| {
+            result |= matches!(ty, LeasedType::Stream(_) | LeasedType::Future(_));
+        });
+        result
+    }
+
+    /// This type and all of its parts
+    fn visit<'a>(&'a self, f: &mut dyn FnMut(&'a LeasedType)) {
+        f(self);
+        match self {
+            LeasedType::Option(ty) => ty.visit(f),
+            LeasedType::Result(ok, err) => ok.iter().chain(err).for_each(|ty| ty.visit(f)),
+            LeasedType::Tuple(types) => types.iter().for_each(|ty| ty.visit(f)),
+            LeasedType::Stream(_)
+            | LeasedType::Future(_)
+            | LeasedType::Borrowed(_)
+            | LeasedType::Other(_) => {}
         }
     }
 
     /// Update the types which aren't affected. Exported interfaces get their own types after
     /// [`apply`], `current` is the one from the changed signature.
     fn refresh(&mut self, resolve: &Resolve, current: &Type) {
-        if let AsyncType::Other(ty) = self {
+        if let LeasedType::Other(ty) = self {
             *ty = *current;
             return;
         }
         let Type::Id(id) = current else { return };
         match (self, &resolve.types[dealias(resolve, *id)].kind) {
-            (AsyncType::Option(ty), TypeDefKind::Option(current)) => ty.refresh(resolve, current),
-            (AsyncType::Result(ok, err), TypeDefKind::Result(current)) => {
+            (LeasedType::Option(ty), TypeDefKind::Option(current)) => ty.refresh(resolve, current),
+            (LeasedType::Result(ok, err), TypeDefKind::Result(current)) => {
                 for (ty, current) in [(ok, &current.ok), (err, &current.err)] {
                     if let (Some(ty), Some(current)) = (ty, current) {
                         ty.refresh(resolve, current);
                     }
                 }
             }
-            (AsyncType::Tuple(types), TypeDefKind::Tuple(current)) => {
+            (LeasedType::Tuple(types), TypeDefKind::Tuple(current)) => {
                 for (ty, current) in types.iter_mut().zip(&current.types) {
                     ty.refresh(resolve, current);
                 }
@@ -133,12 +169,13 @@ impl AsyncType {
     /// have to be the same one, as for the ones created by the parser.
     fn rewrite(&self, resolve: &mut Resolve, handles: Handles, created: &mut Vec<TypeId>) -> Type {
         let kind = match self {
-            AsyncType::Stream(_) => return handles.stream,
-            AsyncType::Future(_) => return handles.future,
-            AsyncType::Other(ty) => return *ty,
-            AsyncType::Option(ty) => TypeDefKind::Option(ty.rewrite(resolve, handles, created)),
-            AsyncType::Result(ok, err) => {
-                let mut case = |ty: &Option<Box<AsyncType>>| {
+            LeasedType::Stream(_) => return handles.stream,
+            LeasedType::Future(_) => return handles.future,
+            LeasedType::Borrowed(_) => return handles.lease,
+            LeasedType::Other(ty) => return *ty,
+            LeasedType::Option(ty) => TypeDefKind::Option(ty.rewrite(resolve, handles, created)),
+            LeasedType::Result(ok, err) => {
+                let mut case = |ty: &Option<Box<LeasedType>>| {
                     ty.as_ref().map(|ty| ty.rewrite(resolve, handles, created))
                 };
                 TypeDefKind::Result(Result_ {
@@ -146,7 +183,7 @@ impl AsyncType {
                     err: case(err),
                 })
             }
-            AsyncType::Tuple(types) => {
+            LeasedType::Tuple(types) => {
                 let types = types.iter().map(|ty| ty.rewrite(resolve, handles, created));
                 let types = types.collect();
                 TypeDefKind::Tuple(Tuple { types })
@@ -166,21 +203,15 @@ impl AsyncType {
 
 impl TypedFunction {
     /// All types which are the contents of a whole block
-    fn contents(&self) -> impl Iterator<Item = &Type> {
-        (self.params.iter().chain([&self.result]).flatten()).chain(self.async_contents(true, true))
+    fn contents(&self) -> Vec<&Type> {
+        let mut contents: Vec<_> = (self.params.iter().chain([&self.result]).flatten()).collect();
+        self.visit_leased(&mut |ty| contents.extend(ty.contents()));
+        contents
     }
 
-    fn async_contents(&self, streams: bool, futures: bool) -> Vec<&Type> {
-        let mut result = Vec::new();
-        for ty in self
-            .async_params
-            .iter()
-            .chain([&self.async_result])
-            .flatten()
-        {
-            ty.contents(streams, futures, &mut result);
-        }
-        result
+    fn visit_leased<'a>(&'a self, f: &mut dyn FnMut(&'a LeasedType)) {
+        let types = self.leased_params.iter().chain([&self.leased_result]);
+        types.flatten().for_each(|ty| ty.visit(f));
     }
 
     /// Is this parameter of the changed signature the buffer for the result?
@@ -266,7 +297,7 @@ pub fn apply(
         let types = &resolve.interfaces[exchange].types;
         (types.get(name).copied()).ok_or_else(|| anyhow!("`{EXCHANGE}` doesn't define `{name}`"))
     };
-    let (block, returned) = (find(BLOCK)?, find(RETURNED)?);
+    let (block, lease, returned) = (find(BLOCK)?, find(LEASE)?, find(RETURNED)?);
 
     let mut state = SharedMemory {
         funcs: HashMap::new(),
@@ -317,6 +348,7 @@ pub fn apply(
     for (interface, key, id) in items {
         // one type of each kind for the whole interface
         let mut handles = None;
+        let mut own_block = None;
         let mut created = Vec::new();
         for func in id.functions(&state.resolve) {
             let name = func.name.clone();
@@ -333,21 +365,36 @@ pub fn apply(
             let handles = match handles {
                 Some(handles) => handles,
                 None => {
-                    let block = import_type(resolve, id, BLOCK, block)?;
+                    let lease = import_type(resolve, id, LEASE, lease)?;
                     let mut alloc = |kind| Type::Id(resolve.types.alloc(anonymous(kind)));
-                    let own = alloc(TypeDefKind::Handle(Handle::Own(block)));
+                    let own = alloc(TypeDefKind::Handle(Handle::Own(lease)));
                     *handles.insert(Handles {
-                        borrow: alloc(TypeDefKind::Handle(Handle::Borrow(block))),
+                        borrow: alloc(TypeDefKind::Handle(Handle::Borrow(lease))),
+                        lease: own,
                         stream: alloc(TypeDefKind::Stream(Some(own))),
                         future: alloc(TypeDefKind::Future(Some(own))),
                     })
                 }
             };
-            let returned = match typed.result {
-                Some(_) => Some(import_type(resolve, id, RETURNED, returned)?),
+            let result = match typed.result {
+                Some(_) => {
+                    let own = match own_block {
+                        Some(own) => own,
+                        None => {
+                            let block = import_type(resolve, id, BLOCK, block)?;
+                            let own = TypeDefKind::Handle(Handle::Own(block));
+                            *own_block.insert(Type::Id(resolve.types.alloc(anonymous(own))))
+                        }
+                    };
+                    let result = match typed.repeatable {
+                        true => Type::Id(import_type(resolve, id, RETURNED, returned)?),
+                        false => own,
+                    };
+                    Some((own, result))
+                }
                 None => None,
             };
-            rewrite(resolve, id, &name, &typed, handles, returned, &mut created);
+            rewrite(resolve, id, &name, &typed, handles, result, &mut created);
             changed.insert(id);
             state.funcs.insert((key.clone(), name), typed);
         }
@@ -472,11 +519,13 @@ fn anonymous(kind: TypeDefKind) -> TypeDef {
 /// Types which replace the original ones
 #[derive(Clone, Copy)]
 struct Handles {
-    /// `borrow<memory-block>`
+    /// `borrow<lease>`
     borrow: Type,
-    /// `stream<memory-block>`
+    /// `own<lease>`
+    lease: Type,
+    /// `stream<lease>`
     stream: Type,
-    /// `future<memory-block>`
+    /// `future<lease>`
     future: Type,
 }
 
@@ -486,34 +535,35 @@ fn rewrite(
     name: &str,
     typed: &TypedFunction,
     handles: Handles,
-    returned: Option<TypeId>,
+    // the additional parameter and the changed result
+    result: Option<(Type, Type)>,
     created: &mut Vec<TypeId>,
 ) {
     let mut rewrite =
-        |ty: &Option<AsyncType>| ty.as_ref().map(|ty| ty.rewrite(resolve, handles, created));
-    let async_params: Vec<_> = typed.async_params.iter().map(&mut rewrite).collect();
-    let async_result = rewrite(&typed.async_result);
+        |ty: &Option<LeasedType>| ty.as_ref().map(|ty| ty.rewrite(resolve, handles, created));
+    let leased_params: Vec<_> = typed.leased_params.iter().map(&mut rewrite).collect();
+    let leased_result = rewrite(&typed.leased_result);
     let func = container.function_mut(resolve, name);
     for (param, ty) in func.params.iter_mut().zip(&typed.params) {
         if ty.is_some() {
             param.ty = handles.borrow;
         }
     }
-    for (param, ty) in func.params.iter_mut().zip(async_params) {
+    for (param, ty) in func.params.iter_mut().zip(leased_params) {
         param.ty = ty.unwrap_or(param.ty);
     }
-    func.result = async_result.or(func.result);
-    if let Some(returned) = returned {
+    func.result = leased_result.or(func.result);
+    if let Some((buffer, returned)) = result {
         let mut name = "result-buffer".to_string();
         while func.params.iter().any(|p| p.name == name) {
             name.push_str("-out");
         }
         func.params.push(Param {
             name,
-            ty: handles.borrow,
+            ty: buffer,
             span: Default::default(),
         });
-        func.result = Some(Type::Id(returned));
+        func.result = Some(returned);
     }
 }
 
@@ -527,6 +577,8 @@ fn needs_memory(resolve: &Resolve, ty: &Type) -> bool {
     let any = |ty: &Option<Type>| ty.as_ref().is_some_and(|ty| needs_memory(resolve, ty));
     match &resolve.types[id].kind {
         TypeDefKind::List(_) | TypeDefKind::Map(..) => true,
+        // Even a value of a fixed size can be large, and the author of the interface wants to lend it
+        TypeDefKind::Borrow(_) => true,
         TypeDefKind::Type(ty) | TypeDefKind::Option(ty) | TypeDefKind::FixedLengthList(ty, _) => {
             needs_memory(resolve, ty)
         }
@@ -537,6 +589,39 @@ fn needs_memory(resolve: &Resolve, ty: &Type) -> bool {
         TypeDefKind::Variant(v) => v.cases.iter().any(|c| any(&c.ty)),
         TypeDefKind::Resource
         | TypeDefKind::Handle(_)
+        | TypeDefKind::Flags(_)
+        | TypeDefKind::Enum(_)
+        | TypeDefKind::Unknown => false,
+    }
+}
+
+/// Does a parameter of this type take ownership of a handle?
+fn takes_handles(resolve: &Resolve, ty: &Type) -> bool {
+    let id = match ty {
+        Type::ErrorContext => return true,
+        Type::Id(id) => *id,
+        _ => return false,
+    };
+    let any = |ty: &Option<Type>| ty.as_ref().is_some_and(|ty| takes_handles(resolve, ty));
+    match &resolve.types[id].kind {
+        // a resource without `borrow` is an owned one
+        TypeDefKind::Resource
+        | TypeDefKind::Handle(Handle::Own(_))
+        | TypeDefKind::Future(_)
+        | TypeDefKind::Stream(_) => true,
+        TypeDefKind::Type(ty)
+        | TypeDefKind::Option(ty)
+        | TypeDefKind::List(ty)
+        | TypeDefKind::FixedLengthList(ty, _)
+        | TypeDefKind::Borrow(ty) => takes_handles(resolve, ty),
+        TypeDefKind::Map(key, value) => {
+            takes_handles(resolve, key) || takes_handles(resolve, value)
+        }
+        TypeDefKind::Result(r) => any(&r.ok) || any(&r.err),
+        TypeDefKind::Record(r) => r.fields.iter().any(|f| takes_handles(resolve, &f.ty)),
+        TypeDefKind::Tuple(t) => t.types.iter().any(|ty| takes_handles(resolve, ty)),
+        TypeDefKind::Variant(v) => v.cases.iter().any(|c| any(&c.ty)),
+        TypeDefKind::Handle(Handle::Borrow(_))
         | TypeDefKind::Flags(_)
         | TypeDefKind::Enum(_)
         | TypeDefKind::Unknown => false,
@@ -601,6 +686,10 @@ fn check_supported(resolve: &Resolve, ty: &Type) -> Result<()> {
             "`{}` inside of shared memory: handles can't be transferred without the host",
             kind.as_str()
         ),
+        TypeDefKind::Borrow(_) => bail!(
+            "`borrow<T>` of a value inside of a list, record or variant is not implemented, \
+             only directly or inside of `option`, `result` and `tuple`"
+        ),
         kind => bail!(
             "`{}` has no flat representation (not implemented)",
             kind.as_str()
@@ -646,7 +735,7 @@ impl SharedMemory {
     /// `None` if there is nothing to pass in shared memory
     fn typed_function(&self, func: &Function) -> Result<Option<TypedFunction>> {
         // the contents of a block, or the type containing blocks
-        let to_block = |ty: &Type| -> Result<(Option<Type>, Option<AsyncType>)> {
+        let to_block = |ty: &Type| -> Result<(Option<Type>, Option<LeasedType>)> {
             if !needs_memory(&self.resolve, ty) {
                 return Ok((None, None));
             }
@@ -656,24 +745,25 @@ impl SharedMemory {
             check_supported(&self.resolve, ty)?;
             Ok((Some(*ty), None))
         };
-        let (mut params, mut async_params) = (Vec::new(), Vec::new());
+        let (mut params, mut leased_params) = (Vec::new(), Vec::new());
         for param in func.params.iter() {
             let (block, async_) = to_block(&param.ty)
                 .map_err(|e| e.context(format!("parameter `{}`", param.name)))?;
             params.push(block);
-            async_params.push(async_);
+            leased_params.push(async_);
         }
-        let (result, async_result) = match &func.result {
+        let (result, leased_result) = match &func.result {
             Some(ty) => to_block(ty).map_err(|e| e.context("result"))?,
             None => (None, None),
         };
         let typed = TypedFunction {
             params,
             result,
-            async_params,
-            async_result,
+            leased_params,
+            leased_result,
+            repeatable: !(func.params.iter()).any(|p| takes_handles(&self.resolve, &p.ty)),
         };
-        if typed.contents().next().is_none() {
+        if typed.contents().is_empty() {
             return Ok(None);
         }
         match func.kind {
@@ -689,52 +779,56 @@ impl SharedMemory {
         Ok(Some(typed))
     }
 
-    /// `None` if there is no stream or future of blocks, or if it is inside of a type which has to be in
+    /// `None` if there is nothing to replace by a lease, or if it is inside of a type which has to be in
     /// shared memory itself. The latter is an error of `check_supported`.
-    fn async_type(&self, ty: &Type) -> Result<Option<AsyncType>> {
+    fn async_type(&self, ty: &Type) -> Result<Option<LeasedType>> {
         if !needs_memory(&self.resolve, ty) {
             return Ok(None);
         }
         let Type::Id(id) = ty else { return Ok(None) };
         // without anything to replace the type remains, as long as it doesn't need memory
         let mut found = false;
-        let mut part = |ty: &Type| -> Result<Option<AsyncType>> {
+        let mut part = |ty: &Type| -> Result<Option<LeasedType>> {
             Ok(match self.async_type(ty)? {
                 Some(ty) => {
                     found = true;
                     Some(ty)
                 }
                 None if needs_memory(&self.resolve, ty) => None,
-                None => Some(AsyncType::Other(*ty)),
+                None => Some(LeasedType::Other(*ty)),
             })
         };
         let result = match &self.resolve.types[dealias(&self.resolve, *id)].kind {
             TypeDefKind::Stream(Some(ty)) => {
                 check_supported(&self.resolve, ty).map_err(|e| e.context("stream"))?;
-                return Ok(Some(AsyncType::Stream(*ty)));
+                return Ok(Some(LeasedType::Stream(*ty)));
             }
             TypeDefKind::Future(Some(ty)) => {
                 check_supported(&self.resolve, ty).map_err(|e| e.context("future"))?;
-                return Ok(Some(AsyncType::Future(*ty)));
+                return Ok(Some(LeasedType::Future(*ty)));
             }
-            TypeDefKind::Option(ty) => part(ty)?.map(|ty| AsyncType::Option(Box::new(ty))),
+            TypeDefKind::Borrow(ty) => {
+                check_supported(&self.resolve, ty).map_err(|e| e.context("borrow"))?;
+                return Ok(Some(LeasedType::Borrowed(*ty)));
+            }
+            TypeDefKind::Option(ty) => part(ty)?.map(|ty| LeasedType::Option(Box::new(ty))),
             TypeDefKind::Result(r) => {
                 // the inner `None`: this case doesn't have a payload
-                let mut case = |ty: &Option<Type>| -> Result<Option<Option<Box<AsyncType>>>> {
+                let mut case = |ty: &Option<Type>| -> Result<Option<Option<Box<LeasedType>>>> {
                     Ok(match ty {
                         Some(ty) => part(ty)?.map(|ty| Some(Box::new(ty))),
                         None => Some(None),
                     })
                 };
                 match (case(&r.ok)?, case(&r.err)?) {
-                    (Some(ok), Some(err)) => Some(AsyncType::Result(ok, err)),
+                    (Some(ok), Some(err)) => Some(LeasedType::Result(ok, err)),
                     _ => None,
                 }
             }
             TypeDefKind::Tuple(t) => {
                 let types: Vec<_> = t.types.iter().map(part).collect::<Result<_>>()?;
                 let types: Option<Vec<_>> = types.into_iter().collect();
-                types.map(AsyncType::Tuple)
+                types.map(LeasedType::Tuple)
             }
             _ => None,
         };
@@ -756,12 +850,12 @@ impl SharedMemory {
             None => ROOT_EXPORT.to_string(),
         };
         let mut typed = self.funcs.get(&(interface, func.name.clone()))?.clone();
-        for (ty, param) in typed.async_params.iter_mut().zip(&func.params) {
+        for (ty, param) in typed.leased_params.iter_mut().zip(&func.params) {
             if let Some(ty) = ty {
                 ty.refresh(resolve, &param.ty);
             }
         }
-        if let (Some(ty), Some(result)) = (&mut typed.async_result, &func.result) {
+        if let (Some(ty), Some(result)) = (&mut typed.leased_result, &func.result) {
             ty.refresh(resolve, result);
         }
         Some(typed)
@@ -773,29 +867,47 @@ impl SharedMemory {
         // independent of the order inside of the map
         funcs.sort_by_key(|(key, _)| *key);
         (funcs.iter())
-            .flat_map(|(_, f)| f.contents().copied())
+            .flat_map(|(_, f)| f.contents())
+            .copied()
             .collect()
     }
 
-    /// Is there a future of a memory block?
+    /// Is there a future of a lease?
     pub fn has_futures(&self) -> bool {
-        (self.funcs.values()).any(|f| !f.async_contents(false, true).is_empty())
+        let filter = |ty: &_| matches!(ty, LeasedType::Future(_));
+        !self.leased_types(filter).is_empty()
     }
 
-    /// Is there a stream of memory blocks?
+    /// Is there a stream of leases?
     pub fn has_streams(&self) -> bool {
         !self.stream_types().is_empty()
     }
 
+    /// Is there a borrowed result?
+    pub fn has_borrowed(&self) -> bool {
+        let filter = |ty: &_| matches!(ty, LeasedType::Borrowed(_));
+        !self.leased_types(filter).is_empty()
+    }
+
+    /// Does any function create its result in a block?
+    pub fn has_results(&self) -> bool {
+        self.funcs.values().any(|f| f.result.is_some())
+    }
+
     /// The types of the elements of streams, in a stable order
     pub fn stream_types(&self) -> IndexSet<Type> {
+        self.leased_types(|ty| matches!(ty, LeasedType::Stream(_)))
+    }
+
+    fn leased_types(&self, filter: fn(&LeasedType) -> bool) -> IndexSet<Type> {
         let mut funcs: Vec<_> = self.funcs.iter().collect();
         // independent of the order inside of the map
         funcs.sort_by_key(|(key, _)| *key);
-        (funcs.iter())
-            .flat_map(|(_, f)| f.async_contents(true, false))
-            .copied()
-            .collect()
+        let mut result = IndexSet::new();
+        for (_, f) in funcs {
+            f.visit_leased(&mut |ty| result.extend(ty.contents().filter(|_| filter(ty))));
+        }
+        result
     }
 
     /// Unique name of the interface or world defining a type, in snake case

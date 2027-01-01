@@ -1304,6 +1304,7 @@ fn is_prim_type_id(resolve: &Resolve, id: TypeId) -> bool {
         | TypeDefKind::Future(_)
         | TypeDefKind::Stream(_)
         | TypeDefKind::FixedLengthList(..)
+        | TypeDefKind::Borrow(_)
         | TypeDefKind::Unknown => false,
         TypeDefKind::Map(key, value) => is_prim_type(resolve, key) && is_prim_type(resolve, value),
     }
@@ -1389,7 +1390,7 @@ pub fn push_ty_name(resolve: &Resolve, ty: &Type, src: &mut String) {
                     src.push_str("borrow_");
                     push_ty_name(resolve, &Type::Id(*resource), src);
                 }
-                TypeDefKind::Unknown => unreachable!(),
+                TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
                 TypeDefKind::FixedLengthList(ty, size) => {
                     src.push_str("array_");
                     push_ty_name(resolve, ty, src);
@@ -1622,7 +1623,7 @@ impl Return {
             | TypeDefKind::Variant(_) => {}
 
             TypeDefKind::Resource => todo!("return_single for resource"),
-            TypeDefKind::Unknown => unreachable!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
         }
 
         self.retptrs.push(*orig_ty);
@@ -2360,7 +2361,7 @@ impl InterfaceGenerator<'_> {
             TypeDefKind::Handle(Handle::Borrow(id) | Handle::Own(id)) => {
                 self.free(&Type::Id(*id), "*ptr");
             }
-            TypeDefKind::Unknown => unreachable!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
             TypeDefKind::FixedLengthList(t, size) => {
                 uwriteln!(self.src.c_helpers, "for (size_t i = 0; i < {size}; i++) {{");
                 self.free(t, "&ptr->elems[i]");
@@ -2475,7 +2476,7 @@ impl InterfaceGenerator<'_> {
             | TypeDefKind::Enum(_)
             | TypeDefKind::Resource
             | TypeDefKind::Handle(Handle::Borrow(_)) => {}
-            TypeDefKind::Unknown => unreachable!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
         }
         let mut result = String::new();
         for (condition, ty, expr) in fields {
@@ -3268,7 +3269,11 @@ void {fn_name}_return({return_ty}) {{
         match &func.result {
             None => ret.scalar = Some(Scalar::Void),
             Some(ty) => {
-                ret.return_single(self.resolve, ty, ty, !self.r#gen.opts.no_sig_flattening);
+                // `T_receive` and `T_return` need the whole result
+                let typed = self.typed_function(func);
+                let flatten = !self.r#gen.opts.no_sig_flattening
+                    && typed.is_none_or(|typed| typed.result.is_none());
+                ret.return_single(self.resolve, ty, ty, flatten);
             }
         }
         return ret;
@@ -3400,7 +3405,7 @@ void {fn_name}_return({return_ty}) {{
 
                 TypeDefKind::Type(ty) => self.contains_droppable_borrow(ty),
 
-                TypeDefKind::Unknown => false,
+                TypeDefKind::Borrow(_) | TypeDefKind::Unknown => false,
                 TypeDefKind::FixedLengthList(ty, _) => self.contains_droppable_borrow(ty),
                 TypeDefKind::Map(key, value) => {
                     self.contains_droppable_borrow(key) || self.contains_droppable_borrow(value)
@@ -5305,7 +5310,7 @@ pub fn is_arg_by_pointer(resolve: &Resolve, ty: &Type) -> bool {
             TypeDefKind::Future(_) => false,
             TypeDefKind::Stream(_) => false,
             TypeDefKind::Resource => todo!("is_arg_by_pointer for resource"),
-            TypeDefKind::Unknown => unreachable!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
         },
         Type::String => true,
         _ => false,

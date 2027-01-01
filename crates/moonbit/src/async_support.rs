@@ -682,7 +682,7 @@ fn find_futures_and_streams_in_type(resolve: &Resolve, ty: &Type, results: &mut 
             }
             results.push(*id);
         }
-        TypeDefKind::Unknown => unreachable!(),
+        TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
     }
 }
 

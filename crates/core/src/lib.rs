@@ -13,6 +13,7 @@ pub use types::{TypeInfo, Types};
 mod path;
 pub use path::name_package_module;
 mod async_;
+mod borrowed_value;
 pub mod shared_memory;
 pub mod symmetric;
 pub use async_::AsyncFilterSet;
@@ -30,6 +31,9 @@ pub enum Direction {
 
 pub trait WorldGenerator {
     fn generate(&mut self, resolve: &mut Resolve, id: WorldId, files: &mut Files) -> Result<()> {
+        if !self.supports_borrowed_values() {
+            borrowed_value::replace_by_copies(resolve);
+        }
         if self.uses_nominal_type_ids() {
             resolve.generate_nominal_type_ids(id);
         }
@@ -95,6 +99,11 @@ pub trait WorldGenerator {
     /// bindings.
     fn uses_nominal_type_ids(&self) -> bool {
         true
+    }
+
+    /// Does this generator know `borrow<T>` for values? Otherwise it gets replaced by `T`.
+    fn supports_borrowed_values(&self) -> bool {
+        false
     }
 
     fn finish_imports(
@@ -220,7 +229,7 @@ where
             generator.type_fixed_length_list(id, name, t, *size, &ty.docs)
         }
         TypeDefKind::Map(key, value) => generator.type_map(id, name, key, value, &ty.docs),
-        TypeDefKind::Unknown => unreachable!(),
+        TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
     }
 }
 
@@ -260,7 +269,7 @@ pub trait AnonymousTypeGenerator<'a> {
                 self.anonymous_type_fixed_length_list(id, t, *size, &ty.docs)
             }
             TypeDefKind::Map(key, value) => self.anonymous_type_map(id, key, value, &ty.docs),
-            TypeDefKind::Unknown => unreachable!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
         }
     }
 }

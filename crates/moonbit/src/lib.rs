@@ -3119,7 +3119,7 @@ fn type_contains_endpoint_fixed_length_list_combination(
         | TypeDefKind::Handle(_)
         | TypeDefKind::Flags(_)
         | TypeDefKind::Enum(_) => false,
-        TypeDefKind::Unknown => unreachable!(),
+        TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
     }
 }
 

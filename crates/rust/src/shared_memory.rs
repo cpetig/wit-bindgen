@@ -12,7 +12,7 @@ use crate::{
 use anyhow::Result;
 use heck::*;
 use std::fmt::Write as _;
-use wit_bindgen_core::shared_memory::{AsyncType, EXCHANGE, SharedMemory, TypedFunction};
+use wit_bindgen_core::shared_memory::{EXCHANGE, LeasedType, SharedMemory, TypedFunction};
 use wit_bindgen_core::{Source, shared_memory, uwrite, uwriteln, wit_parser::*};
 
 /// Formats before writing: `Source` removes spaces at the start of each piece with several lines
@@ -441,16 +441,19 @@ fn record(shm: &SharedMemory, src: &mut Source, id: TypeId, record: &Record, fla
         fields.len()
     );
 }
+
 /// Expression which converts `value` between the type for the user (`wrap`) and the one with plain
-/// blocks
-fn convert_async(shm: &str, ty: &AsyncType, value: &str, wrap: bool) -> String {
-    let closure = |ty: &AsyncType| format!("|v| {}", convert_async(shm, ty, "v", wrap));
+/// leases
+fn convert_leased(shm: &str, ty: &LeasedType, value: &str, wrap: bool) -> String {
+    let closure = |ty: &LeasedType| format!("|v| {}", convert_leased(shm, ty, "v", wrap));
     match ty {
-        AsyncType::Stream(_) if wrap => format!("{shm}::Stream::new({value})"),
-        AsyncType::Future(_) if wrap => format!("{shm}::Future::new({value})"),
-        AsyncType::Stream(_) | AsyncType::Future(_) => format!("{value}.into_inner()"),
-        AsyncType::Option(ty) => format!("{value}.map({})", closure(ty)),
-        AsyncType::Result(ok, err) => {
+        LeasedType::Stream(_) if wrap => format!("{shm}::Stream::new({value})"),
+        LeasedType::Future(_) if wrap => format!("{shm}::Future::new({value})"),
+        LeasedType::Borrowed(_) if wrap => format!("{shm}::Borrowed::new({value})"),
+        LeasedType::Stream(_) | LeasedType::Future(_) => format!("{value}.into_inner()"),
+        LeasedType::Borrowed(_) => format!("{value}.into_lease()"),
+        LeasedType::Option(ty) => format!("{value}.map({})", closure(ty)),
+        LeasedType::Result(ok, err) => {
             let mut result = value.to_string();
             for (method, ty) in [("map", ok), ("map_err", err)] {
                 if let Some(ty) = ty {
@@ -459,13 +462,13 @@ fn convert_async(shm: &str, ty: &AsyncType, value: &str, wrap: bool) -> String {
             }
             result
         }
-        AsyncType::Tuple(types) => {
+        LeasedType::Tuple(types) => {
             let elements: String = (types.iter().enumerate())
-                .map(|(i, ty)| convert_async(shm, ty, &format!("t.{i}"), wrap) + ", ")
+                .map(|(i, ty)| convert_leased(shm, ty, &format!("t.{i}"), wrap) + ", ")
                 .collect();
             format!("{{ let t = {value}; ({elements}) }}")
         }
-        AsyncType::Other(_) => value.to_string(),
+        LeasedType::Other(_) => value.to_string(),
     }
 }
 
@@ -519,29 +522,34 @@ impl<'a> InterfaceGenerator<'a> {
         flat_type(state, ty, &flat, &self.path_to_root())
     }
 
-    /// Type with a `Stream` or `Future` inside
-    fn async_type(&mut self, ty: &AsyncType) -> String {
+    /// Type with a `Stream`, `Future` or borrowed value inside. The latter depends on `self` for
+    /// the caller (`import`).
+    fn leased_type(&mut self, ty: &LeasedType, import: bool) -> String {
         let shm = self.r#gen.shared_memory_path().to_string();
-        let mut case = |ty: &Option<Box<AsyncType>>| match ty {
-            Some(ty) => self.async_type(ty),
+        let mut case = |ty: &Option<Box<LeasedType>>| match ty {
+            Some(ty) => self.leased_type(ty, import),
             None => "()".to_string(),
         };
         match ty {
-            AsyncType::Stream(ty) => format!("{shm}::Stream<{}>", self.flat_type(ty)),
-            AsyncType::Future(ty) => format!("{shm}::Future<{}>", self.flat_type(ty)),
-            AsyncType::Option(ty) => {
-                format!("::core::option::Option<{}>", self.async_type(ty))
+            LeasedType::Stream(ty) => format!("{shm}::Stream<{}>", self.flat_type(ty)),
+            LeasedType::Future(ty) => format!("{shm}::Future<{}>", self.flat_type(ty)),
+            LeasedType::Borrowed(ty) if import => {
+                format!("{shm}::Borrowed<'_, {}>", self.flat_type(ty))
             }
-            AsyncType::Result(ok, err) => {
+            LeasedType::Borrowed(ty) => format!("{shm}::Block<{}>", self.flat_type(ty)),
+            LeasedType::Option(ty) => {
+                format!("::core::option::Option<{}>", self.leased_type(ty, import))
+            }
+            LeasedType::Result(ok, err) => {
                 format!("::core::result::Result<{}, {}>", case(ok), case(err))
             }
-            AsyncType::Tuple(types) => {
+            LeasedType::Tuple(types) => {
                 let types: String = (types.iter())
-                    .map(|ty| self.async_type(ty) + ", ")
+                    .map(|ty| self.leased_type(ty, import) + ", ")
                     .collect();
                 format!("({types})")
             }
-            AsyncType::Other(ty) => self.capture(|me| me.print_param_type(ty, true)),
+            LeasedType::Other(ty) => self.capture(|me| me.print_param_type(ty, true)),
         }
     }
 
@@ -583,7 +591,7 @@ impl<'a> InterfaceGenerator<'a> {
         self.rustdoc(&func.docs);
         uwrite!(self.src, "pub {async_}fn {name}(");
         let mut args = Vec::new();
-        let mut buffer = String::new();
+        let mut pool = String::new();
         for (i, param) in func.params.iter().enumerate() {
             if i == 0 && sig.self_is_first_param {
                 self.src.push_str("&self,");
@@ -594,12 +602,12 @@ impl<'a> InterfaceGenerator<'a> {
                 Some(Some(ty)) => {
                     let ty = self.flat_type(ty);
                     uwrite!(self.src, "{ident}: &{shm}::Block<{ty}>,");
-                    args.push(format!("{ident}.as_memory_block()"));
+                    args.push(format!("{ident}.as_lease()"));
                 }
                 Some(None) => {
-                    if let Some(ty) = &typed.async_params[i] {
-                        args.push(convert_async(&shm, ty, &ident, false));
-                        let ty = self.async_type(ty);
+                    if let Some(ty) = &typed.leased_params[i] {
+                        args.push(convert_leased(&shm, ty, &ident, false));
+                        let ty = self.leased_type(ty, true);
                         uwrite!(self.src, "{ident}: {ty},");
                         continue;
                     }
@@ -609,9 +617,12 @@ impl<'a> InterfaceGenerator<'a> {
                 }
                 // the additional parameter for the result
                 None => {
-                    uwrite!(self.src, "{ident}: &mut {shm}::Buffer,");
-                    args.push(format!("{ident}.as_memory_block()"));
-                    buffer = ident;
+                    uwrite!(self.src, "{ident}: &{shm}::Pool,");
+                    args.push(match typed.repeatable {
+                        true => "call__.buffer()".to_string(),
+                        false => format!("{ident}.take().into_memory_block()"),
+                    });
+                    pool = ident;
                 }
             }
         }
@@ -624,22 +635,40 @@ impl<'a> InterfaceGenerator<'a> {
             _ => "",
         };
         let call = format!("{path}{wire}({}){await_}", args.join(", "));
-        if let Some(ty) = &typed.async_result {
-            let result = convert_async(&shm, ty, "returned__", true);
-            let ty = self.async_type(ty);
+        if let Some(ty) = &typed.leased_result {
+            let result = convert_leased(&shm, ty, "returned__", true);
+            let ty = self.leased_type(ty, true);
             uwriteln!(self.src, "{ty} {{ let returned__ = {call}; {result} }}");
             return;
         }
         match &typed.result {
             Some(ty) => {
                 let ty = self.flat_type(ty);
+                // `Result` even if this can't overflow: the functions look the same then
                 uwriteln!(
                     self.src,
-                    "::core::result::Result<{shm}::Block<{ty}>, {shm}::CallError> {{
-                        let returned__ = {call};
-                        {buffer}.receive(returned__)
-                    }}"
+                    "::core::result::Result<{shm}::Owned<{ty}>, {shm}::CallError> {{"
                 );
+                match typed.repeatable {
+                    // the arguments are references or plain values, so they are still there
+                    true => uwriteln!(
+                        self.src,
+                        "let mut call__ = {pool}.call();
+                        loop {{
+                            let returned__ = {call};
+                            if let Some(result__) = call__.finish(returned__) {{
+                                return result__;
+                            }}
+                        }}
+                        }}"
+                    ),
+                    false => uwriteln!(
+                        self.src,
+                        "let returned__ = {call};
+                        Ok({pool}.receive(returned__))
+                        }}"
+                    ),
+                }
             }
             None => {
                 self.print_plain_result(func, "Self");
@@ -670,29 +699,31 @@ impl<'a> InterfaceGenerator<'a> {
             let ident = to_rust_ident(&param.name);
             let ty = match typed.params.get(i) {
                 Some(Some(ty)) => format!("{shm}::Input<'_, {}>", self.flat_type(ty)),
-                Some(None) => match &typed.async_params[i] {
-                    Some(ty) => self.async_type(ty),
+                Some(None) => match &typed.leased_params[i] {
+                    Some(ty) => self.leased_type(ty, false),
                     None => self.capture(|me| me.print_param_type(&param.ty, true)),
                 },
                 None => {
                     let ty = self.flat_type(typed.result.as_ref().unwrap());
-                    format!("{shm}::Output<'_, {ty}>")
+                    format!("{shm}::Output<{ty}>")
                 }
             };
             uwrite!(self.src, "{ident}: {ty},");
         }
         self.src.push_str(") -> ");
-        if let Some(ty) = &typed.async_result {
-            let ty = self.async_type(ty);
+        if let Some(ty) = &typed.leased_result {
+            let ty = self.leased_type(ty, false);
             self.src.push_str(&ty);
             return;
         }
         match &typed.result {
             Some(ty) => {
                 let ty = self.flat_type(ty);
+                // `Reply` includes the request for a larger buffer
+                let result = if typed.repeatable { "Reply" } else { "Owned" };
                 uwrite!(
                     self.src,
-                    "::core::result::Result<{shm}::Reply<{ty}>, {shm}::CallError>"
+                    "::core::result::Result<{shm}::{result}<{ty}>, {shm}::CallError>"
                 );
             }
             None => {
@@ -735,8 +766,8 @@ impl<'a> InterfaceGenerator<'a> {
             uwrite!(self.src, "{ident}: {ty},");
             match typed.params.get(i) {
                 Some(Some(_)) => args.push(format!("{shm}::Input::new({ident})")),
-                Some(None) => args.push(match &typed.async_params[i] {
-                    Some(ty) => convert_async(&shm, ty, &ident, true),
+                Some(None) => args.push(match &typed.leased_params[i] {
+                    Some(ty) => convert_leased(&shm, ty, &ident, true),
                     None => ident,
                 }),
                 None => args.push(format!("{shm}::Output::new({ident})")),
@@ -745,17 +776,21 @@ impl<'a> InterfaceGenerator<'a> {
         self.src.push_str(") -> ");
         self.print_plain_result(func, "T_");
         let call = format!("T_::{}({}){await_}", method_name(func), args.join(", "));
-        if let Some(ty) = &typed.async_result {
-            let result = convert_async(&shm, ty, "result__", false);
+        if let Some(ty) = &typed.leased_result {
+            let result = convert_leased(&shm, ty, "result__", false);
             uwriteln!(self.src, "{{ let result__ = {call}; {result} }}");
         } else if typed.result.is_some() {
             // errors of the interface are part of the result, so this is a bug (or a lack of
             // resources) as in the copying case
+            let convert = match typed.repeatable {
+                true => "into_returned",
+                false => "into_memory_block",
+            };
             uwriteln!(
                 self.src,
                 "{{
                     match {call} {{
-                        Ok(reply) => reply.into_returned(),
+                        Ok(reply) => reply.{convert}(),
                         Err(e) => panic!(\"creating the result of `{}`: {{e}}\"),
                     }}
                 }}",

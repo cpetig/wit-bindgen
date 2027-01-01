@@ -113,31 +113,51 @@ static bool $w_flat_string_check($w_shm_checker_t *checker, const uint8_t *p) {
 // after `detach`, so this ends once there is room for all simultaneous attachments.
 //
 // `address` is a resource only to get its size right, the handle is the address itself.
-static $w_shm_status_t $w_shm_attach($x_borrow_memory_block_t block, $x_attach_options_t options, $x_memory_area_t *area) {
-  $w_shm_status_t status = $w_shm_host_attach(block, options, area);
+static $w_shm_status_t $w_shm_grow(uint32_t size) {
 #ifdef __wasm__
-  if (status == $W_SHM_HOST_ERROR($X_ERROR_NO_STORAGE)) {
-    const size_t page = 65536;
-    size_t pages = ((size_t) $x_method_memory_block_minimum_size(block) + page - 1) / page;
-    size_t previous = __builtin_wasm_memory_grow(0, pages);
-    if (previous == (size_t) -1) {
-      return status;
-    }
+  const size_t page = 65536;
+  size_t pages = ((size_t) size + page - 1) / page;
+  size_t previous = __builtin_wasm_memory_grow(0, pages);
+  if (previous != (size_t) -1) {
     $x_memory_area_t storage;
     storage.addr.__handle = ($HANDLE) (previous * page);
     storage.size = (uint32_t) (pages * page);
-    status = $w_shm_host_add_storage(&storage);
+    return $w_shm_host_add_storage(&storage);
+  }
+#else
+  (void) size;
+#endif
+  return $W_SHM_HOST_ERROR($X_ERROR_NO_STORAGE);
+}
+
+static $w_shm_status_t $w_shm_attach($x_borrow_memory_block_t block, $x_attach_options_t options, $x_memory_area_t *area) {
+  $w_shm_status_t status = $w_shm_host_attach(block, options, area);
+  if (status == $W_SHM_HOST_ERROR($X_ERROR_NO_STORAGE)) {
+    status = $w_shm_grow($x_method_memory_block_minimum_size(block));
     if (status == $W_SHM_OK) {
       status = $w_shm_host_attach(block, options, area);
     }
   }
-#endif
+  return status;
+}
+
+static $w_shm_status_t $w_shm_attach_lease($x_borrow_lease_t lease, $x_memory_area_t *area) {
+  $w_shm_status_t status = $w_shm_host_attach_lease(lease, area);
+  if (status == $W_SHM_HOST_ERROR($X_ERROR_NO_STORAGE)) {
+    status = $w_shm_grow($x_method_lease_minimum_size(lease));
+    if (status == $W_SHM_OK) {
+      status = $w_shm_host_attach_lease(lease, area);
+    }
+  }
   return status;
 }
 
 void $w_shm_close($w_shm_reader_t *reader) {
-  if (reader->attached) {
-    $x_method_memory_block_detach(reader->block, 0); // shared: nothing gets consumed
+  if (reader->attached && reader->is_lease) {
+    $x_method_lease_detach(($x_borrow_lease_t) { reader->handle });
+  } else if (reader->attached) {
+    // shared: nothing gets consumed
+    $x_method_memory_block_detach(($x_borrow_memory_block_t) { reader->handle }, 0);
   }
   free(reader->copy);
   reader->attached = false;
@@ -145,20 +165,28 @@ void $w_shm_close($w_shm_reader_t *reader) {
 }
 
 // `check` can be NULL
-static $w_shm_status_t $w_shm_read($x_borrow_memory_block_t block, $w_shm_reader_t *reader, const void **value, size_t size, size_t align, $w_shm_check_t check, const uint8_t *schema, size_t schema_len) {
+static $w_shm_status_t $w_shm_read($HANDLE handle, bool is_lease, $w_shm_reader_t *reader, const void **value, size_t size, size_t align, $w_shm_check_t check, const uint8_t *schema, size_t schema_len) {
   $w_shm_status_t status = $W_SHM_OK;
   $x_memory_area_t area;
   $x_block_layout_t layout;
-  reader->block = block;
+  // only one of them is used
+  $x_borrow_lease_t lease = { handle };
+  $x_borrow_memory_block_t block = { handle };
+  reader->handle = handle;
+  reader->is_lease = is_lease;
   reader->copy = NULL;
   reader->attached = false;
   *value = NULL;
-  $x_method_memory_block_layout(block, &layout);
+  if (is_lease) {
+    $x_method_lease_layout(lease, &layout);
+  } else {
+    $x_method_memory_block_layout(block, &layout);
+  }
   // a copy of a less aligned partition would have a different alignment
   bool can_copy = layout.alignment >= 8;
   bool copy = can_copy && !layout.prefer_attach;
   if (!copy) {
-    status = $w_shm_attach(block, $X_ATTACH_OPTIONS_SHARED, &area);
+    status = is_lease ? $w_shm_attach_lease(lease, &area) : $w_shm_attach(block, $X_ATTACH_OPTIONS_SHARED, &area);
     if (status == $W_SHM_OK) {
       reader->attached = true;
     } else if (can_copy && status == $W_SHM_HOST_ERROR($X_ERROR_BUSY)) {
@@ -175,7 +203,7 @@ static $w_shm_status_t $w_shm_read($x_borrow_memory_block_t block, $w_shm_reader
     }
     area.addr.__handle = ($HANDLE) (uintptr_t) reader->copy;
     area.size = layout.valid;
-    status = $w_shm_host_read(block, &area);
+    status = is_lease ? $w_shm_host_read_lease(lease, &area) : $w_shm_host_read(block, &area);
   }
   if (status == $W_SHM_OK) {
     const uint8_t *start = (const uint8_t *) (uintptr_t) area.addr.__handle;
@@ -185,7 +213,9 @@ static $w_shm_status_t $w_shm_read($x_borrow_memory_block_t block, $w_shm_reader
       checker.budget = area.size - size;
       // perhaps the host did this already, see `$w_shm_finish`
       $w_list_u8_t type = { (uint8_t *) schema, schema_len };
-      if (check == NULL || $x_method_memory_block_is_checked(block, &type) || check(&checker, start)) {
+      if (check == NULL ||
+          (is_lease ? $x_method_lease_is_checked(lease, &type) : $x_method_memory_block_is_checked(block, &type)) ||
+          check(&checker, start)) {
         *value = start;
         return $W_SHM_OK;
       }
@@ -280,65 +310,107 @@ static $w_shm_status_t $w_shm_finish($w_shm_writer_t *writer, const uint8_t *sch
   return writer->status;
 }
 
-static $w_shm_status_t $w_shm_publish($w_shm_writer_t *writer, const uint8_t *schema, size_t schema_len, $x_own_memory_block_t *block) {
+static $w_shm_status_t $w_shm_publish($w_shm_writer_t *writer, const uint8_t *schema, size_t schema_len, $x_own_lease_t *lease) {
   $w_shm_status_t status = $w_shm_finish(writer, schema, schema_len);
-  return status == $W_SHM_OK ? $w_shm_host_lease(writer->block, block) : status;
+  return status == $W_SHM_OK ? $w_shm_host_lease(writer->block, lease) : status;
+}
+
+$x_own_memory_block_t $w_shm_pool_take($w_shm_pool_t *pool) {
+  for (uint32_t i = pool->count; i-- > 0;) {
+    $x_own_memory_block_t buffer = pool->free[i];
+    $x_block_layout_t layout;
+    $x_method_memory_block_layout($x_borrow_memory_block(buffer), &layout);
+    bool too_small = layout.size < pool->size;
+    // fails while there is a lease
+    if (too_small || $w_shm_host_clear($x_borrow_memory_block(buffer)) == $W_SHM_OK) {
+      pool->free[i] = pool->free[--pool->count];
+      if (!too_small) {
+        return buffer;
+      }
+      $x_memory_block_drop_own(buffer);
+    }
+  }
+  return $x_constructor_memory_block(pool->size == 0 ? 1 : pool->size);
+}
+
+void $w_shm_pool_put($w_shm_pool_t *pool, $x_own_memory_block_t buffer) {
+  if (pool->count < $W_SHM_POOL_BUFFERS) {
+    pool->free[pool->count++] = buffer;
+  } else {
+    $x_memory_block_drop_own(buffer);
+  }
+}
+
+void $w_shm_pool_clear($w_shm_pool_t *pool) {
+  while (pool->count > 0) {
+    $x_memory_block_drop_own(pool->free[--pool->count]);
+  }
+}
+
+// from now on results need the size of this buffer
+__attribute__((unused))
+static void $w_shm_pool_grow($w_shm_pool_t *pool, $x_own_memory_block_t buffer) {
+  $x_block_layout_t layout;
+  $x_method_memory_block_layout($x_borrow_memory_block(buffer), &layout);
+  if (pool->size < layout.size) {
+    pool->size = layout.size;
+  }
+}
+
+void $w_shm_overflow($x_own_memory_block_t buffer, uint32_t required, $x_returned_t *ret) {
+  ret->is_err = true;
+  ret->val.err.unused = buffer;
+  ret->val.err.required = required;
 }
 
 __attribute__((unused))
-static $w_shm_status_t $w_shm_receive($x_borrow_memory_block_t buffer, const $x_returned_t *returned, $x_own_memory_block_t *block, uint32_t *required) {
-  switch (returned->tag) {
-    case $X_RETURNED_OTHER:
-      *block = returned->val.other;
-      return $W_SHM_OK;
-    case $X_RETURNED_OVERFLOW:
-      if (required != NULL) {
-        *required = returned->val.overflow;
-      }
-      return $W_SHM_OVERFLOW;
-    default:
-      // this checks that the callee doesn't write any longer
-      return $w_shm_host_lease(buffer, block);
+static bool $w_shm_receive($w_shm_pool_t *pool, $x_returned_t *returned, $x_own_memory_block_t *block, $w_shm_status_t *status) {
+  *status = $W_SHM_OK;
+  if (!returned->is_err) {
+    *block = returned->val.ok;
+    $w_shm_pool_grow(pool, *block);
+    return false;
   }
+  $x_overflow_t *overflow = &returned->val.err;
+  $x_block_layout_t layout;
+  $x_method_memory_block_layout($x_borrow_memory_block(overflow->unused), &layout);
+  if (pool->size < overflow->required) {
+    pool->size = overflow->required;
+  }
+  $w_shm_pool_put(pool, overflow->unused);
+  if (layout.size < overflow->required) {
+    return true;
+  }
+  // it wouldn't help to try it again
+  *status = $W_SHM_OVERFLOW;
+  return false;
 }
 
 typedef bool (*$w_shm_fill_t)($w_shm_writer_t *writer, void *value, void *context);
 
+// Returns a block containing the value: either `buffer` or a larger one, the other one is dropped
 __attribute__((unused))
-static $w_shm_status_t $w_shm_write($w_shm_writer_t *writer, $x_borrow_memory_block_t buffer, size_t size, size_t align, const uint8_t *schema, size_t schema_len, $w_shm_fill_t fill, void *context) {
-  void *value;
-  $w_shm_status_t status = $w_shm_create(writer, buffer, &value, size, align);
-  if (status == $W_SHM_OK && !fill(writer, value, context) && writer->status == $W_SHM_OK) {
-    writer->status = $W_SHM_INVALID;
-  }
-  return $w_shm_finish(writer, schema, schema_len);
-}
-
-__attribute__((unused))
-static $w_shm_status_t $w_shm_reply($x_borrow_memory_block_t buffer, size_t size, size_t align, const uint8_t *schema, size_t schema_len, $w_shm_fill_t fill, void *context, $x_returned_t *ret) {
-  $w_shm_writer_t writer;
-  $w_shm_status_t status = $w_shm_write(&writer, buffer, size, align, schema, schema_len, fill, context);
-  if (status == $W_SHM_OK) {
-    ret->tag = $X_RETURNED_IN_PLACE;
-    return status;
-  }
+static $w_shm_status_t $w_shm_fill($x_own_memory_block_t buffer, size_t size, size_t align, const uint8_t *schema, size_t schema_len, $w_shm_fill_t fill, void *context, $x_own_memory_block_t *result) {
   $x_block_layout_t layout;
-  $x_method_memory_block_layout(buffer, &layout);
+  $x_method_memory_block_layout($x_borrow_memory_block(buffer), &layout);
   uint32_t capacity = layout.size < 2048 ? 2048 : layout.size;
-  while (status == $W_SHM_TOO_SMALL && capacity <= UINT32_MAX / 2) {
+  while (true) {
+    $w_shm_writer_t writer;
+    void *value;
+    $w_shm_status_t status = $w_shm_create(&writer, $x_borrow_memory_block(buffer), &value, size, align);
+    if (status == $W_SHM_OK && !fill(&writer, value, context) && writer.status == $W_SHM_OK) {
+      writer.status = $W_SHM_INVALID;
+    }
+    status = $w_shm_finish(&writer, schema, schema_len);
+    if (status == $W_SHM_OK) {
+      *result = buffer;
+      return status;
+    }
+    $x_memory_block_drop_own(buffer);
+    if (status != $W_SHM_TOO_SMALL || capacity > UINT32_MAX / 2) {
+      return status;
+    }
     capacity *= 2;
-    $x_own_memory_block_t larger = $x_constructor_memory_block(capacity);
-    $x_own_memory_block_t lease;
-    status = $w_shm_write(&writer, $x_borrow_memory_block(larger), size, align, schema, schema_len, fill, context);
-    if (status == $W_SHM_OK) {
-      status = $w_shm_host_lease($x_borrow_memory_block(larger), &lease);
-    }
-    // only the lease remains, the storage is freed when the receiver drops it
-    $x_memory_block_drop_own(larger);
-    if (status == $W_SHM_OK) {
-      ret->tag = $X_RETURNED_OTHER;
-      ret->val.other = lease;
-    }
+    buffer = $x_constructor_memory_block(capacity);
   }
-  return status;
 }

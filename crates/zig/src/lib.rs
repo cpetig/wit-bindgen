@@ -426,6 +426,7 @@ impl<'a> Gen<'a> {
             | TypeDefKind::Resource
             | TypeDefKind::Future(_)
             | TypeDefKind::Stream(_)
+            | TypeDefKind::Borrow(_)
             | TypeDefKind::Unknown => {}
         }
         out
@@ -715,6 +716,7 @@ impl<'a> Gen<'a> {
                     TypeDefKind::Future(_)
                     | TypeDefKind::Stream(_)
                     | TypeDefKind::Map(_, _)
+                    | TypeDefKind::Borrow(_)
                     | TypeDefKind::Unknown => unreachable!(),
                 }
             }
@@ -907,6 +909,7 @@ impl<'a> Gen<'a> {
             | TypeDefKind::Future(_)
             | TypeDefKind::Stream(_)
             | TypeDefKind::Map(_, _)
+            | TypeDefKind::Borrow(_)
             | TypeDefKind::Unknown => unreachable!(),
         }
     }

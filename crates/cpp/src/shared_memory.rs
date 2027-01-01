@@ -11,7 +11,7 @@ use std::fmt::Write;
 use wit_bindgen_c::to_c_ident;
 use wit_bindgen_core::{
     abi::AbiVariant,
-    shared_memory::{AsyncType, EXCHANGE, SharedMemory, TypedFunction},
+    shared_memory::{EXCHANGE, LeasedType, SharedMemory, TypedFunction},
     uwriteln,
     wit_parser::*,
 };
@@ -124,17 +124,22 @@ impl Cpp {
                 using Address = exchange::Address;
                 using AttachOptions = exchange::AttachOptions;
                 using Error = exchange::Error;
+                using Lease = exchange::Lease;
                 using MemoryArea = exchange::MemoryArea;
                 using MemoryBlock = exchange::MemoryBlock;
+                using Overflow = exchange::Overflow;
                 using ResourceBase = wit::ResourceImportBase;
-                using Returned = exchange::Returned;
+                using Returned = std::expected<MemoryBlock, Overflow>;
                 };
                 using Buffer = wit::shm::Buffer<SharedMemoryTypes>;
+                using Pool = wit::shm::Pool<SharedMemoryTypes>;
                 using CallError = wit::shm::CallError;
                 template <class T> using Expected = wit::shm::Expected<T>;
                 ",
             );
-            for name in ["Access", "Block", "Input", "Output", "Reply"] {
+            for name in [
+                "Access", "Block", "Borrowed", "Input", "Output", "Owned", "Reply",
+            ] {
                 uwriteln!(
                     self.h_src.src,
                     "template <class T> using {name} = wit::shm::{name}<T, SharedMemoryTypes>;"
@@ -145,8 +150,8 @@ impl Cpp {
                 self.dependencies.needs_optional = true;
                 self.h_src.src.push_str(
                     "/// A stream of blocks, perhaps shared with other subscribers of the same data
-                    template <class T> struct Stream : wit::StreamReader<exchange::MemoryBlock> {
-                    using Reader = wit::StreamReader<exchange::MemoryBlock>;
+                    template <class T> struct Stream : wit::StreamReader<exchange::Lease> {
+                    using Reader = wit::StreamReader<exchange::Lease>;
                     Stream() = default;
                     Stream(Reader &&reader) : Reader(std::move(reader)) {}
                     /// Wait for the next element, its contents are checked by `Read`. There is no value after
@@ -166,8 +171,8 @@ impl Cpp {
             self.dependencies.needs_wit = true;
             self.h_src.src.push_str(
                 "/// The value is a block
-                template <class T> struct Future : wit::FutureReader<exchange::MemoryBlock> {
-                using Reader = wit::FutureReader<exchange::MemoryBlock>;
+                template <class T> struct Future : wit::FutureReader<exchange::Lease> {
+                using Reader = wit::FutureReader<exchange::Lease>;
                 Future() = default;
                 Future(Reader &&reader) : Reader(std::move(reader)) {}
                 /// Wait for the value, its contents are checked by `Read`
@@ -225,20 +230,15 @@ impl Cpp {
             auto written = wit::shm::detail::write<T, Types>(block, f);
             if (!written.has_value())
             co_return written;
-            co_return co_await Send(std::move(block));
-            }}
-
-            /// Send existing data, for example from a different topic, without copying it
-            wit::Task<Result> Forward(Block block) const {{
-            co_return co_await Send(std::move(block).into_memory_block());
-            }}
-
-            private:
-            wit::Task<Result> Send(typename Types::MemoryBlock block) const {{
             auto sent = co_await publisher_.Publish(std::move(block));
             if (!sent.has_value())
             co_return wit::shm::detail::host_error(sent.error());
             co_return Result();
+            }}
+
+            /// Send existing data, for example from a different topic, without copying it
+            wit::Task<void> Forward(Block block) const {{
+            co_await publisher_.Forward(std::move(block).into_lease());
             }}
             }};"
         );
@@ -494,41 +494,44 @@ impl CppInterfaceGenerator<'_> {
             }
             Some(Some(ty)) => Some(self.shared_memory_type("Input", ty)),
             Some(None) => {
-                let ty = typed.async_params[index].as_ref()?;
-                self.shared_memory_async(ty)
+                let ty = typed.leased_params[index].as_ref()?;
+                self.leased_type(ty, import)
             }
             None if import => {
                 let exchange = self.r#gen.exchange_namespace(self.resolve);
-                Some(format!("{exchange}::Buffer &"))
+                Some(format!("{exchange}::Pool &"))
             }
             None => Some(self.shared_memory_type("Output", typed.result.as_ref().unwrap())),
         }
     }
 
-    /// `None`: streams and futures of blocks without a type, as there is no coroutine to wait for
-    /// the next one. `Stream` and `Future` are derived from the plain ones, so there are implicit
-    /// conversions, also for the types containing them.
-    fn shared_memory_async(&mut self, ty: &AsyncType) -> Option<String> {
+    /// `None`: streams and futures of leases without a type, as there is no coroutine to wait for
+    /// the next one. `Stream`, `Future` and `Borrowed` can be created from the plain ones, so there
+    /// are implicit conversions, also for the types containing them.
+    fn leased_type(&mut self, ty: &LeasedType, import: bool) -> Option<String> {
         self.r#gen.dependencies.needs_wit_shm = true;
-        (!self.r#gen.opts.std_future_api()).then(|| self.async_type(ty))
+        (!self.r#gen.opts.std_future_api() || !ty.is_async())
+            .then(|| self.leased_type_name(ty, import))
     }
 
-    fn async_type(&mut self, ty: &AsyncType) -> String {
+    fn leased_type_name(&mut self, ty: &LeasedType, import: bool) -> String {
         match ty {
-            AsyncType::Stream(ty) => self.shared_memory_type("Stream", ty),
-            AsyncType::Future(ty) => self.shared_memory_type("Future", ty),
-            AsyncType::Option(ty) => {
+            LeasedType::Stream(ty) => self.shared_memory_type("Stream", ty),
+            LeasedType::Future(ty) => self.shared_memory_type("Future", ty),
+            LeasedType::Borrowed(ty) if import => self.shared_memory_type("Borrowed", ty),
+            LeasedType::Borrowed(ty) => self.shared_memory_type("Block", ty),
+            LeasedType::Option(ty) => {
                 self.r#gen.dependencies.needs_optional = true;
-                format!("std::optional<{}>", self.async_type(ty))
+                format!("std::optional<{}>", self.leased_type_name(ty, import))
             }
-            AsyncType::Result(ok, err) => {
+            LeasedType::Result(ok, err) => {
                 self.r#gen.dependencies.needs_expected = true;
                 let ok = match ok {
-                    Some(ty) => self.async_type(ty),
+                    Some(ty) => self.leased_type_name(ty, import),
                     None => "void".to_string(),
                 };
                 let err = match err {
-                    Some(ty) => self.async_type(ty),
+                    Some(ty) => self.leased_type_name(ty, import),
                     None => {
                         self.r#gen.dependencies.needs_wit = true;
                         "wit::Void".to_string()
@@ -536,12 +539,14 @@ impl CppInterfaceGenerator<'_> {
                 };
                 format!("std::expected<{ok}, {err}>")
             }
-            AsyncType::Tuple(types) => {
+            LeasedType::Tuple(types) => {
                 self.r#gen.dependencies.needs_tuple = true;
-                let types: Vec<_> = (types.iter()).map(|ty| self.async_type(ty)).collect();
+                let types: Vec<_> = (types.iter())
+                    .map(|ty| self.leased_type_name(ty, import))
+                    .collect();
                 format!("std::tuple<{}>", types.join(", "))
             }
-            AsyncType::Other(ty) => self.type_name(ty, &[], Flavor::InStruct),
+            LeasedType::Other(ty) => self.type_name(ty, &[], Flavor::InStruct),
         }
     }
 
@@ -551,17 +556,21 @@ impl CppInterfaceGenerator<'_> {
         variant: AbiVariant,
     ) -> Option<String> {
         let typed = self.typed_function(func)?;
-        if let Some(ty) = &typed.async_result {
-            return self.shared_memory_async(ty);
+        if let Some(ty) = &typed.leased_result {
+            return self.leased_type(ty, is_import(variant));
         }
         let ty = typed.result?;
-        let name = if is_import(variant) { "Block" } else { "Reply" };
+        // `Reply` includes the request for a larger buffer
+        let name = match typed.repeatable && !is_import(variant) {
+            true => "Reply",
+            false => "Owned",
+        };
         self.r#gen.dependencies.needs_expected = true;
         let ty = self.shared_memory_type(name, &ty);
         Some(format!("std::expected<{ty}, wit::shm::CallError>"))
     }
 
-    /// Exported function: wrap the borrowed handles
+    /// Exported function: wrap the handles
     pub(crate) fn shared_memory_arguments(
         &mut self,
         func: &Function,
@@ -578,20 +587,76 @@ impl CppInterfaceGenerator<'_> {
     /// Exported function: the result as expected by the host
     pub(crate) fn shared_memory_reply(&self, func: &Function, call: String) -> String {
         match self.typed_function(func) {
-            Some(TypedFunction {
-                result: Some(_), ..
-            }) => format!("wit::shm::detail::into_returned({call})"),
+            Some(typed) if typed.result.is_some() => {
+                let convert = match typed.repeatable {
+                    true => "into_returned",
+                    false => "into_memory_block",
+                };
+                format!("wit::shm::detail::{convert}({call})")
+            }
             _ => call,
         }
     }
 
-    /// Imported function: converts the result of the host to the one expected by the user
-    pub(crate) fn shared_memory_receive(&self, func: &Function) -> Option<String> {
-        let ty = self.typed_function(func)?.result?;
-        let buffer = to_c_ident(&func.params.last().unwrap().name);
+    /// Imported function: how to get the result
+    pub(crate) fn shared_memory_receive(
+        &self,
+        func: &Function,
+        variant: AbiVariant,
+    ) -> Option<Receive> {
+        let typed = self.typed_function(func)?;
+        let ty = typed.result?;
         let state = self.r#gen.shared_memory.as_ref().unwrap();
-        let ty = self.r#gen.flat_type(state, &ty);
-        Some(format!("{buffer}.Receive<{ty}>"))
+        // a callback can't start the next call
+        let callback = variant == AbiVariant::GuestImportAsync && self.r#gen.opts.std_future_api();
+        Some(Receive {
+            pool: to_c_ident(&func.params.last().unwrap().name),
+            ty: self.r#gen.flat_type(state, &ty),
+            repeatable: typed.repeatable,
+            callback,
+        })
+    }
+}
+
+/// An imported function with a result in shared memory
+pub(crate) struct Receive {
+    /// Name of the parameter
+    pool: String,
+    /// The contents of the block
+    ty: String,
+    /// Can the callee ask for a larger buffer?
+    repeatable: bool,
+    /// No loop is possible, so the user gets an error instead
+    callback: bool,
+}
+
+/// Used instead of the last argument, this hands over a buffer
+pub(crate) const CALL_BUFFER: &str = "_call.Buffer()";
+
+impl Receive {
+    /// The function around `code`
+    pub(crate) fn wrap(&self, code: &str) -> String {
+        let call = format!("auto _call = {}.Begin();", self.pool);
+        match self.repeatable && !self.callback {
+            true => format!("{call}\nfor (;;) {{\n{code}}}\n"),
+            false => format!("{call}\n{code}"),
+        }
+    }
+
+    /// Statements and expression which convert the result of the host to the one expected by the user
+    pub(crate) fn convert(&self, returned: &str) -> (String, String) {
+        let ty = &self.ty;
+        if self.repeatable && !self.callback {
+            let finish = format!(
+                "auto _result = _call.Finish<{ty}>(std::move({returned}));
+                if (!_result.has_value()) continue;\n"
+            );
+            (finish, "std::move(_result.value())".to_string())
+        } else {
+            let receive = if self.repeatable { "Check" } else { "Receive" };
+            let result = format!("_call.{receive}<{ty}>(std::move(_returned))");
+            (format!("auto &&_returned = {returned};\n"), result)
+        }
     }
 }
 

@@ -1372,7 +1372,7 @@ impl CppInterfaceGenerator<'_> {
                 self.type_fixed_length_list(id, name, t, *size, &ty.docs)
             }
             TypeDefKind::Map(k, v) => self.type_map(id, name, k, v, &ty.docs),
-            TypeDefKind::Unknown => unreachable!(),
+            TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
         }
     }
 
@@ -1940,7 +1940,7 @@ impl CppInterfaceGenerator<'_> {
             uwriteln!(self.r#gen.h_src.src, "");
         }
         Self::docs(&mut self.r#gen.h_src.src, &func.docs);
-        let params = self.print_signature(func, variant, !export);
+        let mut params = self.print_signature(func, variant, !export);
         let special = is_special_method(func);
         if matches!(special, SpecialMethod::None) {
             self.generate_futures_and_streams(func, variant);
@@ -2154,6 +2154,13 @@ impl CppInterfaceGenerator<'_> {
                         namespace.push(owner.name.as_ref().unwrap().to_upper_camel_case());
                         namespace
                     };
+                    let receive = match export {
+                        true => None,
+                        false => self.shared_memory_receive(func, variant),
+                    };
+                    if receive.is_some() {
+                        *params.last_mut().unwrap() = shared_memory::CALL_BUFFER.to_string();
+                    }
                     let mut f = FunctionBindgen::new(self, params);
                     if !export {
                         f.namespace = namespace.clone();
@@ -2161,9 +2168,7 @@ impl CppInterfaceGenerator<'_> {
                     f.variant = variant;
                     f.needs_dealloc = needs_dealloc;
                     f.has_result = func.result.is_some();
-                    if !export {
-                        f.shared_memory_receive = f.r#gen.shared_memory_receive(func);
-                    }
+                    f.shared_memory_receive = receive;
                     let is_async = matches!(
                         variant,
                         AbiVariant::GuestImportAsync
@@ -2183,6 +2188,9 @@ impl CppInterfaceGenerator<'_> {
                     let needs_argument_buffers = f.needs_argument_buffers;
                     let needs_borrowed_handles = f.needs_borrowed_handles;
                     let mut code = format!("{}{}", ret_area_decl, String::from(f.src));
+                    if let Some(receive) = &f.shared_memory_receive {
+                        code = receive.wrap(&code);
+                    }
                     if needs_argument_buffers {
                         self.r#gen.dependencies.needs_memory = true;
                         self.r#gen.dependencies.needs_vector = true;
@@ -3096,7 +3104,7 @@ impl CppInterfaceGenerator<'_> {
                         format!("wit::unordered_map<{k}, {v}>")
                     }
                 }
-                TypeDefKind::Unknown => todo!(),
+                TypeDefKind::Borrow(_) | TypeDefKind::Unknown => todo!(),
             },
             Type::ErrorContext => {
                 self.r#gen.dependencies.needs_wit = true;
@@ -3753,9 +3761,8 @@ struct FunctionBindgen<'a, 'b> {
     /// imported resources borrowed by the arguments of an export
     needs_borrowed_handles: bool,
     has_result: bool,
-    /// imported functions with a result in shared memory: the function which
-    /// converts the result of the host
-    shared_memory_receive: Option<String>,
+    /// imported functions with a result in shared memory
+    shared_memory_receive: Option<shared_memory::Receive>,
     leak_on_insertion: Option<String>,
     return_pointer_area_size: ArchitectureSize,
     return_pointer_area_align: Alignment,
@@ -3825,9 +3832,11 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
         }
     }
 
-    fn receive_shared_memory(&self, operands: &mut [String]) {
+    fn receive_shared_memory(&mut self, operands: &mut [String]) {
         if let (Some(receive), [returned]) = (&self.shared_memory_receive, operands) {
-            *returned = format!("{receive}(std::move({returned}))");
+            let (statements, result) = receive.convert(returned);
+            self.src.push_str(&statements);
+            *returned = result;
         }
     }
 
@@ -5179,16 +5188,11 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                         }
                         None => "void".to_string(),
                     };
-                    let mut keep = self
+                    let keep = self
                         .async_keep_alive
                         .iter()
                         .map(|name| format!(", _keep_{name} = {name}"))
                         .collect::<String>();
-                    if shared_memory.is_some() {
-                        // the buffer for the result, a reference
-                        let buffer = to_c_ident(&wit_func.params.last().unwrap().name);
-                        keep.push_str(&format!(", &{buffer}"));
-                    }
                     uwriteln!(
                         self.src,
                         "return wit::detail::import_future<{result_type}>(ret, [={keep}]() mutable -> {result_type} {{"
@@ -5260,7 +5264,8 @@ impl<'a, 'b> Bindgen for FunctionBindgen<'a, 'b> {
                                 self.src,
                                 "return wit::detail::export_future(std::move(task{task_ret}), [=](auto&& ret{ret}) mutable {{"
                             );
-                            results.push(if self.r#gen.shared_memory_receive(func).is_some() {
+                            let typed = self.r#gen.typed_function(func);
+                            results.push(if typed.is_some_and(|typed| typed.result.is_some()) {
                                 let reply = self
                                     .r#gen
                                     .shared_memory_reply(func, format!("std::move(ret{ret})"));
@@ -5980,7 +5985,7 @@ fn sort_types<'a>(
                 TypeDefKind::Handle(_) | TypeDefKind::Flags(_) | TypeDefKind::Enum(_) => {
                     self.sorted.insert(tid);
                 }
-                TypeDefKind::Unknown => unreachable!(),
+                TypeDefKind::Borrow(_) | TypeDefKind::Unknown => unreachable!(),
             }
         }
     }

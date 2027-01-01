@@ -6,8 +6,13 @@
 // independent of its address and gets accessed in place.
 //
 // `wit::shm` attaches, checks, writes and publishes blocks. The generated code defines
-// `Block<T>`, `Buffer`, `Input<T>`, `Output<T>` and `Reply<T>` next to the `MemoryBlock` of the host
-// interface, these are the names to use.
+// these classes next to the `MemoryBlock` and `Lease` of the host interface:
+// - `Block<T>` is a lease: shared read access, the contents can't change while it exists. This is
+//   used for arguments (create them with `Buffer::Fill`), streams and futures.
+// - `Owned<T>` hands over the memory together with the value, this is the result of a function. In
+//   exchange the caller hands over an empty `Buffer` of its `Pool`.
+// - `Borrowed<T>` is the result of a method which lends a value of its resource
+// - `Input<T>`, `Output<T>` and `Reply<T>` are the arguments and results of an exported function
 #pragma once
 #include <algorithm>
 #include <array>
@@ -20,12 +25,13 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
-#include <variant>
+#include <vector>
 
 namespace wit {
 namespace flat {
@@ -543,14 +549,14 @@ namespace shm {
 struct CallError {
   enum class Kind : uint8_t {
     /// The host couldn't attach, lease or read the block, `value` is its error code. `kBusy` for a
-    /// `Buffer` means that a `Block` created from it is still in use.
+    /// `Buffer` or `Owned` means that a `Block` created from it is still in use.
     kHost,
     /// the value doesn't fit into the buffer
     kTooSmall,
     /// The contents are not a valid value of this type
     kInvalid,
-    /// The buffer is too small for the result and the callee didn't provide a larger one,
-    /// `value` is a sufficient size.
+    /// The callee asks for a buffer of the size `value`, normally a larger one is provided
+    /// automatically
     kOverflow,
   };
   Kind kind;
@@ -608,12 +614,23 @@ struct Attached {
   uint32_t size;
 };
 
+// Read access is possible with both types of handles
+
+template <class X> auto attach_read(const typename X::MemoryBlock &block) {
+  return block.Attach(X::AttachOptions::kShared);
+}
+template <class X> auto attach_read(const typename X::Lease &lease) { return lease.Attach(); }
+template <class X> void detach_read(const typename X::MemoryBlock &block) {
+  block.Detach(0); // shared: nothing gets consumed
+}
+template <class X> void detach_read(const typename X::Lease &lease) { lease.Detach(); }
+
 /// The host needs a position in linear memory to attach a block. If the component didn't donate
 /// enough (`AddStorage`), the linear memory grows, bypassing the allocator. The host uses it again
 /// after `Detach`, so this ends once there is room for all simultaneous attachments.
-template <class X>
-Expected<Attached> attach(const typename X::MemoryBlock &block, typename X::AttachOptions options) {
-  auto result = block.Attach(options);
+template <class X, class Handle, class F>
+Expected<Attached> attach([[maybe_unused]] const Handle &block, F attach) {
+  auto result = attach();
 #ifdef __wasm__
   if (!result.has_value() && result.error() == X::Error::kNoStorage) {
     constexpr size_t kPage = 65536;
@@ -625,7 +642,7 @@ Expected<Attached> attach(const typename X::MemoryBlock &block, typename X::Atta
                                                     static_cast<uint32_t>(pages * kPage)));
     if (!added.has_value())
       return host_error(added.error());
-    result = block.Attach(options);
+    result = attach();
   }
 #endif
   if (!result.has_value())
@@ -639,7 +656,8 @@ template <class T, class X, class F>
 Expected<void> write(const typename X::MemoryBlock &block, F &f) {
   static_assert(std::is_invocable_r_v<bool, F &, flat::Writer &, T &>,
                 "expected a function bool(wit::flat::Writer&, T&)");
-  auto area = attach<X>(block, X::AttachOptions::kWrite | X::AttachOptions::kShared);
+  auto area = attach<X>(
+      block, [&] { return block.Attach(X::AttachOptions::kWrite | X::AttachOptions::kShared); });
   if (!area.has_value())
     return std::unexpected<CallError>(area.error());
   flat::Writer writer(area->start, area->size);
@@ -666,32 +684,35 @@ Expected<void> write(const typename X::MemoryBlock &block, F &f) {
 /// (whatever the host expects to be faster), and its contents have been checked.
 /// The block has to exist longer than this object.
 template <class T, class X> class Access {
-  using MemoryBlock = typename X::MemoryBlock;
-  const MemoryBlock *attached_ = nullptr;
+  /// a `MemoryBlock` or `Lease`, and how to detach it
+  const void *attached_ = nullptr;
+  void (*detach_)(const void *) = nullptr;
   void *copy_ = nullptr;
   const T *value_ = nullptr;
   Access() = default;
 
 public:
   Access(Access &&other) noexcept
-      : attached_(std::exchange(other.attached_, nullptr)),
+      : attached_(std::exchange(other.attached_, nullptr)), detach_(other.detach_),
         copy_(std::exchange(other.copy_, nullptr)), value_(std::exchange(other.value_, nullptr)) {}
   Access &operator=(Access &&other) noexcept {
     std::swap(attached_, other.attached_);
+    std::swap(detach_, other.detach_);
     std::swap(copy_, other.copy_);
     std::swap(value_, other.value_);
     return *this;
   }
   ~Access() {
     if (attached_ != nullptr)
-      attached_->Detach(0); // shared: nothing gets consumed
+      detach_(attached_);
     std::free(copy_);
   }
 
   const T &operator*() const { return *value_; }
   const T *operator->() const { return value_; }
 
-  static Expected<Access> Open(const MemoryBlock &block) {
+  /// `Handle` is either a `MemoryBlock` or a `Lease`
+  template <class Handle> static Expected<Access> Open(const Handle &block) {
     const auto layout = block.Layout();
     // a copy of a less aligned partition would have a different alignment
     const bool can_copy = layout.alignment >= 8;
@@ -700,9 +721,12 @@ public:
     size_t size = 0;
     bool copy = can_copy && !layout.prefer_attach;
     if (!copy) {
-      auto area = detail::attach<X>(block, X::AttachOptions::kShared);
+      auto area = detail::attach<X>(block, [&] { return detail::attach_read<X>(block); });
       if (area.has_value()) {
         result.attached_ = &block;
+        result.detach_ = [](const void *handle) {
+          detail::detach_read<X>(*static_cast<const Handle *>(handle));
+        };
         start = area->start;
         size = area->size;
       } else if (can_copy && area.error().Is(X::Error::kBusy)) {
@@ -717,8 +741,7 @@ public:
       result.copy_ = std::malloc(size == 0 ? 1 : size);
       if (result.copy_ == nullptr)
         return detail::host_error(X::Error::kNoStorage);
-      auto read =
-          block.Read(detail::area<X>(result.copy_, static_cast<uint32_t>(size)));
+      auto read = block.Read(detail::area<X>(result.copy_, static_cast<uint32_t>(size)));
       if (!read.has_value())
         return detail::host_error(read.error());
       start = static_cast<const uint8_t *>(result.copy_);
@@ -731,31 +754,51 @@ public:
   }
 };
 
-/// Read-only shared memory containing a `T`. The storage belongs to whoever created the `Buffer`,
-/// which can't be written to before all of its blocks are gone.
+/// A lease of a block containing a `T`: shared read access, the contents can't change while it exists.
+/// The storage belongs to whoever created the `Buffer`, which can't be written to before all of its
+/// leases are gone.
 template <class T, class X> class Block {
-  using MemoryBlock = typename X::MemoryBlock;
-  MemoryBlock block_;
+  using Lease = typename X::Lease;
+  Lease lease_;
 
 public:
   /// The contents are checked by `Read`
-  explicit Block(MemoryBlock &&block) : block_(std::move(block)) {}
+  explicit Block(Lease &&lease) : lease_(std::move(lease)) {}
   Block(Block &&) = default;
   /// Drops the previous block
   Block &operator=(Block &&other) noexcept {
-    detail::replace(block_, std::move(other.block_));
+    detail::replace(lease_, std::move(other.lease_));
     return *this;
   }
 
-  Expected<Access<T, X>> Read() const { return Access<T, X>::Open(block_); }
+  Expected<Access<T, X>> Read() const { return Access<T, X>::Open(lease_); }
   /// Doesn't copy the contents
-  Block Clone() const { return Block(block_.Clone()); }
+  Block Clone() const { return Block(lease_.Clone()); }
 
-  const MemoryBlock &get() const { return block_; }
-  MemoryBlock into_memory_block() && { return std::move(block_); }
+  const Lease &get() const { return lease_; }
+  Lease into_lease() && { return std::move(lease_); }
+  /// Used by generated code
+  auto into_handle() { return lease_.into_handle(); }
 };
 
-/// Shared memory to write to
+/// The result `borrow<T>` of a method: read access to a value which belongs to the resource. So
+/// destroy it before the resource, which can't change the value meanwhile.
+template <class T, class X> class Borrowed {
+  Block<T, X> block_;
+
+public:
+  // both are used by generated code
+  Borrowed(typename X::Lease &&lease) : block_(std::move(lease)) {}
+  Borrowed(typename X::ResourceBase &&handle) : block_(typename X::Lease(std::move(handle))) {}
+
+  Expected<Access<T, X>> Read() const { return block_.Read(); }
+  /// Pass the value to another function. Don't keep a clone of it: the resource needs its memory.
+  const Block<T, X> &block() const { return block_; }
+};
+
+template <class T, class X> class Owned;
+
+/// Memory to write to, it belongs to us until we hand it over
 template <class X> class Buffer {
   using MemoryBlock = typename X::MemoryBlock;
   MemoryBlock block_;
@@ -769,126 +812,260 @@ public:
     return *this;
   }
 
-  /// Write a value in place and publish it. `f` is a `bool(wit::flat::Writer &, T &)`, the result
-  /// `false` gives up. This buffer can be used again as soon as the block (and all of its
-  /// clones) is destroyed, until then the error is `kBusy`.
+  /// Size in bytes
+  uint32_t capacity() const { return block_.Layout().size; }
+
+  /// Write a value in place and publish it, for example as an argument. `f` is a
+  /// `bool(wit::flat::Writer &, T &)`, the result `false` gives up. This buffer can be used again as
+  /// soon as the block (and all of its clones) is destroyed, until then the error is `kBusy`.
   template <class T, class F> Expected<Block<T, X>> Fill(F &&f) {
     auto written = detail::write<T, X>(block_, f);
     if (!written.has_value())
       return std::unexpected<CallError>(written.error());
-    return Lease<T>();
-  }
-
-  /// Wait until this buffer can be used again
-  auto Released() const { return block_.Released(); }
-
-  const MemoryBlock &get() const { return block_; }
-  MemoryBlock into_memory_block() && { return std::move(block_); }
-
-  /// Used by generated code: the result of a call which got this buffer
-  template <class T> Expected<Block<T, X>> Receive(typename X::Returned &&returned) {
-    using Returned = typename X::Returned;
-    if (auto *other = std::get_if<typename Returned::Other>(&returned.variants))
-      return Block<T, X>(std::move(other->value));
-    if (auto *overflow = std::get_if<typename Returned::Overflow>(&returned.variants))
-      return detail::fail(CallError::Kind::kOverflow, overflow->value);
-    // this checks that the callee doesn't write any longer
-    return Lease<T>();
-  }
-
-private:
-  template <class T> Expected<Block<T, X>> Lease() {
     auto lease = block_.Lease();
     if (!lease.has_value())
       return detail::host_error(lease.error());
     return Block<T, X>(std::move(*lease));
   }
+
+  /// Write a value in place. The value takes over the memory, but not after an error.
+  template <class T, class F> Expected<Owned<T, X>> Write(F &&f) && {
+    auto written = detail::write<T, X>(block_, f);
+    if (!written.has_value())
+      return std::unexpected<CallError>(written.error());
+    return Owned<T, X>(std::move(block_));
+  }
+
+  /// Wait until this buffer can be used again, see `Fill`
+  auto Released() const { return block_.Released(); }
+
+  const MemoryBlock &get() const { return block_; }
+  MemoryBlock into_memory_block() && { return std::move(block_); }
+};
+
+/// Buffers for the results of functions. A call hands over one of them and returns another one with
+/// the result, which comes back to the pool when this `Owned` is destroyed. So after some calls there
+/// are enough buffers of a sufficient size, independent of the order.
+///
+/// Copies refer to the same pool. It isn't synchronized, so use one for each thread.
+template <class X> class Pool {
+  using MemoryBlock = typename X::MemoryBlock;
+  struct State {
+    uint32_t size;
+    std::vector<MemoryBlock> free;
+  };
+  std::shared_ptr<State> state_;
+
+public:
+  /// `size` in bytes of a typical result, buffers are created on demand
+  explicit Pool(uint32_t size) : state_(std::make_shared<State>()) {
+    state_->size = size == 0 ? 1 : size;
+  }
+
+  /// Get an empty buffer: one which nobody reads any more, or a new one
+  Buffer<X> Take() const {
+    auto &free = state_->free;
+    for (size_t i = free.size(); i-- > 0;) {
+      const bool too_small = free[i].Layout().size < state_->size;
+      // fails while there is a lease
+      if (!too_small && !free[i].Clear().has_value())
+        continue;
+      Buffer<X> buffer(std::move(free[i]));
+      if (i + 1 < free.size())
+        detail::replace(free[i], std::move(free.back()));
+      free.pop_back();
+      if (!too_small)
+        return buffer;
+    }
+    return Buffer<X>(state_->size);
+  }
+
+  /// Keep a buffer for later
+  void Put(Buffer<X> &&buffer) const {
+    state_->free.push_back(std::move(buffer).into_memory_block());
+  }
+
+  /// Used by generated code: one call of an imported function. It is repeated with a larger
+  /// buffer if the callee asks for one.
+  class Call {
+    Pool pool_;
+    int attempts_ = 0;
+
+  public:
+    explicit Call(const Pool &pool) : pool_(pool) {}
+
+    MemoryBlock Buffer() {
+      ++attempts_;
+      return pool_.Take().into_memory_block();
+    }
+
+    /// The result of a function which can't be repeated
+    template <class T> Expected<Owned<T, X>> Receive(MemoryBlock &&block) {
+      pool_.Grow(block.Layout().size);
+      return Owned<T, X>(std::move(block), pool_);
+    }
+    /// An error if the buffer was too small, then the next call gets a larger one
+    template <class T> Expected<Owned<T, X>> Check(typename X::Returned &&returned) {
+      if (returned.has_value())
+        return Receive<T>(std::move(*returned));
+      auto &overflow = returned.error();
+      const uint32_t required = overflow.required;
+      pool_.Grow(required);
+      pool_.Put(wit::shm::Buffer<X>(std::move(overflow.unused)));
+      return detail::fail(CallError::Kind::kOverflow, required);
+    }
+    /// Empty: the call didn't happen, repeat it
+    template <class T> std::optional<Expected<Owned<T, X>>> Finish(typename X::Returned &&returned) {
+      // once is sufficient, unless the data changes meanwhile
+      constexpr int kLimit = 4;
+      auto result = Check<T>(std::move(returned));
+      if (!result.has_value() && attempts_ < kLimit)
+        return std::nullopt;
+      return result;
+    }
+  };
+
+  /// Used by generated code
+  Call Begin() const { return Call(*this); }
+
+  /// Number of buffers in the pool, some of them can still be leased
+  size_t size() const { return state_->free.size(); }
+
+private:
+  /// From now on results need this size
+  void Grow(uint32_t size) const {
+    if (state_->size < size)
+      state_->size = size;
+  }
+};
+
+/// A value of type `T` together with the memory it is in. Nobody else can change it, or has access to
+/// it unless we `Lease` it.
+template <class T, class X> class Owned {
+  using MemoryBlock = typename X::MemoryBlock;
+  MemoryBlock block_;
+  std::optional<Pool<X>> pool_;
+
+public:
+  /// The contents are checked by `Read`
+  explicit Owned(MemoryBlock &&block) : block_(std::move(block)) {}
+  /// The memory goes to the pool afterwards
+  Owned(MemoryBlock &&block, const Pool<X> &pool) : block_(std::move(block)), pool_(pool) {}
+  Owned(Owned &&other) noexcept
+      : block_(std::move(other.block_)), pool_(std::exchange(other.pool_, std::nullopt)) {}
+  Owned &operator=(Owned &&other) noexcept {
+    detail::replace(*this, std::move(other));
+    return *this;
+  }
+  ~Owned() {
+    if (pool_.has_value())
+      pool_->Put(Buffer<X>(std::move(block_)));
+  }
+
+  Expected<Access<T, X>> Read() const { return Access<T, X>::Open(block_); }
+  /// Share the contents, for example to pass them to another function. The memory can be used for
+  /// something else after the last lease is destroyed, a `Pool` takes care of this.
+  Expected<Block<T, X>> Lease() const {
+    auto lease = block_.Lease();
+    if (!lease.has_value())
+      return detail::host_error(lease.error());
+    return Block<T, X>(std::move(*lease));
+  }
+
+  const MemoryBlock &get() const { return block_; }
+  /// Hand over the value, for example as the result of a function
+  MemoryBlock into_memory_block() && {
+    pool_.reset();
+    return std::move(block_);
+  }
+  /// Use the memory for something else
+  Buffer<X> into_buffer() && { return Buffer<X>(std::move(*this).into_memory_block()); }
 };
 
 /// An argument of an exported function, only valid during the call.
 /// Nothing is attached or copied before `Read`.
 template <class T, class X> class Input {
-  using MemoryBlock = typename X::MemoryBlock;
-  const MemoryBlock *block_;
+  using Lease = typename X::Lease;
+  const Lease *lease_;
 
 public:
-  explicit Input(const MemoryBlock &block) : block_(&block) {}
+  explicit Input(const Lease &lease) : lease_(&lease) {}
 
-  Expected<Access<T, X>> Read() const { return Access<T, X>::Open(*block_); }
+  Expected<Access<T, X>> Read() const { return Access<T, X>::Open(*lease_); }
   /// Keep the argument after the call, or pass it on, without copying the contents.
   /// The caller can't reuse its buffer before this block is destroyed.
-  Block<T, X> ToBlock() const { return Block<T, X>(block_->Clone()); }
+  Block<T, X> ToBlock() const { return Block<T, X>(lease_->Clone()); }
 
-  const MemoryBlock &get() const { return *block_; }
+  const Lease &get() const { return *lease_; }
 };
 
-/// The result of an exported function. Create it with `Output::Fill`, or from any `Block` to
-/// forward existing data.
+/// The result of an exported function. Create it with `Output::Fill`, or from any `Owned` value.
 template <class T, class X> class Reply {
   using Returned = typename X::Returned;
   Returned returned_;
 
 public:
   explicit Reply(Returned &&returned) : returned_(std::move(returned)) {}
-  Reply(Block<T, X> &&block)
-      : returned_{typename Returned::Other{std::move(block).into_memory_block()}} {}
+  Reply(Owned<T, X> &&value) : returned_(std::move(value).into_memory_block()) {}
   /// Used by generated code
   Returned into_returned() && { return std::move(returned_); }
 };
 
-/// Where an exported function creates its result: the buffer of the caller, which is lent
-/// exclusively for the duration of the call.
+/// An empty buffer for the result of an exported function, it belongs to the function now. So use it
+/// for the result with `Fill`, or keep it (`into_buffer`) and return any other `Owned` value.
 template <class T, class X> class Output {
   using MemoryBlock = typename X::MemoryBlock;
-  using Returned = typename X::Returned;
-  const MemoryBlock *block_;
+  Buffer<X> buffer_;
 
 public:
-  explicit Output(const MemoryBlock &block) : block_(&block) {}
+  explicit Output(MemoryBlock &&block) : buffer_(std::move(block)) {}
+  Output(Output &&) = default;
 
   /// Size of the buffer
-  uint32_t capacity() const { return block_->Layout().size; }
+  uint32_t capacity() const { return buffer_.capacity(); }
 
   /// Write the result in place, `f` is a `bool(wit::flat::Writer &, T &)`. If the buffer of the
   /// caller is too small `f` is called again with larger ones, so it should only write the value
-  /// and do nothing else.
-  template <class F> Expected<Reply<T, X>> Fill(F &&f) const {
-    auto written = detail::write<T, X>(*block_, f);
-    if (written.has_value())
-      return Reply<T, X>(Returned{typename Returned::InPlace{}});
+  /// and do nothing else. The caller keeps the larger one for its next calls.
+  template <class F> Expected<Owned<T, X>> Fill(F &&f) {
     uint32_t size = capacity();
     if (size < 2048)
       size = 2048;
-    while (written.error().kind == CallError::Kind::kTooSmall && size <= UINT32_MAX / 2) {
+    while (true) {
+      auto value = std::move(buffer_).template Write<T>(f);
+      if (value.has_value() || value.error().kind != CallError::Kind::kTooSmall ||
+          size > UINT32_MAX / 2)
+        return value;
       size *= 2;
-      // only the lease remains, the storage is freed when the receiver drops it
-      auto block = Buffer<X>(size).template Fill<T>(f);
-      if (block.has_value())
-        return Reply<T, X>(std::move(*block));
-      written = std::unexpected<CallError>(block.error());
+      buffer_ = Buffer<X>(size);
     }
-    return std::unexpected<CallError>(written.error());
   }
 
-  /// Refuse to create the result, `required` is the size of a sufficient buffer
-  Reply<T, X> Overflow(uint32_t required) const {
-    return Reply<T, X>(Returned{typename Returned::Overflow{required}});
+  /// Keep the buffer, for example to prepare the result of a later call
+  Buffer<X> into_buffer() && { return std::move(buffer_); }
+
+  /// The buffer is too small, `required` is the size of a sufficient one. The caller repeats the
+  /// call with a larger one, so this function must not have changed anything yet.
+  Reply<T, X> Overflow(uint32_t required) {
+    return Reply<T, X>(typename X::Returned(std::unexpected(
+        typename X::Overflow{std::move(buffer_).into_memory_block(), required})));
   }
-
-  /// Pass the buffer of the caller on to a different function
-  Buffer<X> AsBuffer() const { return Buffer<X>(block_->Clone()); }
-
-  const MemoryBlock &get() const { return *block_; }
 };
 
 namespace detail {
-/// Used by generated code. Errors of the interface are part of the result, so a failure is a bug
-/// (or a lack of resources) as in the copying case.
+// Used by generated code. Errors of the interface are part of the result, so a failure is a bug
+// (or a lack of resources) as in the copying case.
 template <class T, class X>
 typename X::Returned into_returned(Expected<Reply<T, X>> &&reply) {
   if (!reply.has_value())
     std::abort();
   return std::move(*reply).into_returned();
+}
+template <class T, class X>
+typename X::MemoryBlock into_memory_block(Expected<Owned<T, X>> &&value) {
+  if (!value.has_value())
+    std::abort();
+  return std::move(*value).into_memory_block();
 }
 } // namespace detail
 } // namespace shm

@@ -7,7 +7,9 @@ const SHM: &str = "
     package test:shm;
     interface exchange {
         resource memory-block { constructor(size: u32); }
-        variant returned { in-place, other(memory-block), overflow(u32) }
+        resource lease;
+        record overflow { unused: memory-block, required: u32 }
+        type returned = result<memory-block, overflow>;
     }
 ";
 
@@ -16,7 +18,9 @@ fn generate_with(shm: &str, wit: &str, filter: &str) -> Result<String, String> {
     if !shm.is_empty() {
         resolve.push_str("shm.wit", shm).unwrap();
     }
-    let pkg = resolve.push_str("test.wit", wit).unwrap();
+    let pkg = resolve
+        .push_str("test.wit", wit)
+        .map_err(|e| format!("{e:#}"))?;
     let mut world = resolve.select_world(&[pkg], Some("w")).unwrap();
     let mut generator = wit_bindgen_rust::Opts {
         shared_memory: vec![filter.to_string()],
@@ -52,16 +56,71 @@ fn function(signature: &str) -> Result<String, String> {
 #[test]
 fn import_and_export() {
     let src = function("func(l: list<u8>, n: u32) -> string").unwrap();
-    let src = src.split_whitespace().collect::<Vec<_>>().join(" ");
+    let src = src.split_whitespace().collect::<String>();
+    // depends on the line breaks of rustfmt
+    let src = src.replace(",)", ")").replace(",>", ">");
+    let text = "wasm_shm::flat::String<u32>";
+    let list = "wasm_shm::flat::Vec<u8,u32>";
+    let result = "::core::result::Result<wasm_shm::";
     for expected in [
-        "pub fn f( l: &wasm_shm::Block<wasm_shm::flat::Vec<u8, u32>>, n: u32, \
-         result_buffer: &mut wasm_shm::Buffer, )",
-        "fn f( l: wasm_shm::Input<'_, wasm_shm::flat::Vec<u8, u32>>, n: u32, \
-         result_buffer: wasm_shm::Output<'_, wasm_shm::flat::String<u32>>, )",
-        "use wasm_shm as __with_name0;",
+        format!(
+            "pubfnf(l:&wasm_shm::Block<{list}>,n:u32,result_buffer:&wasm_shm::Pool)\
+             ->{result}Owned<{text}>,wasm_shm::CallError>"
+        ),
+        format!(
+            "fnf(l:wasm_shm::Input<'_,{list}>,n:u32,result_buffer:wasm_shm::Output<{text}>)\
+             ->{result}Reply<{text}>,wasm_shm::CallError>"
+        ),
+        "usewasm_shmas__with_name0;".to_string(),
+    ] {
+        assert!(src.contains(&expected), "`{expected}` not found in {src}");
+    }
+}
+
+/// The caller can't repeat a call which consumed a handle, so there is no way to ask for a larger
+/// buffer
+#[test]
+fn repeatable() {
+    for (signature, repeatable) in [
+        ("func(r: borrow<r>, s: string) -> string", true),
+        ("async func(n: u32) -> string", true),
+        ("func(r: own<r>) -> string", false),
+        ("func(s: stream<string>) -> string", false),
+        ("func(f: option<future<u8>>) -> string", false),
+    ] {
+        let src = function(signature).unwrap();
+        let src = src.split_whitespace().collect::<String>();
+        assert_eq!(src.contains("loop{"), repeatable, "{signature}: {src}");
+        assert_eq!(
+            src.contains("wasm_shm::Reply<"),
+            repeatable,
+            "{signature}: {src}"
+        );
+    }
+}
+
+fn method(signature: &str) -> Result<String, String> {
+    generate(
+        &format!(
+            "interface i {{ resource r {{ f: {signature}; }} }} world w {{ import i; export i; }}"
+        ),
+        "all",
+    )
+}
+
+#[test]
+fn borrowed_results() {
+    let src = method("func() -> borrow<list<u8>>").unwrap();
+    let src = src.split_whitespace().collect::<String>();
+    for expected in [
+        // no longer than the resource
+        "pubfnf(&self)->wasm_shm::Borrowed<'_,wasm_shm::flat::Vec<u8,u32>>{",
+        "fnf(&self)->wasm_shm::Block<wasm_shm::flat::Vec<u8,u32>>;",
     ] {
         assert!(src.contains(expected), "`{expected}` not found in {src}");
     }
+    let error = method("func() -> borrow<list<r>>").unwrap_err();
+    assert!(error.contains("a value which contains handles"), "{error}");
 }
 
 /// Compiling and using them is a part of <https://github.com/cpetig/wasm-shm-test>
@@ -249,4 +308,14 @@ fn missing_exchange() {
     let wit = "package a:b; interface i { f: func(s: string); } world w { import i; }";
     let error = generate_with("", wit, "all").unwrap_err();
     assert!(error.contains("test:shm/exchange"), "{error}");
+}
+
+/// Without shared memory the caller gets a copy
+#[test]
+fn borrowed_results_are_copied() {
+    let wit = "interface i { resource r { f: func() -> borrow<list<u8>>; } f: func(l: list<u8>); }
+        world w { import i; export i; }";
+    let src = generate(wit, "a:b/i@1.0.0#f").unwrap();
+    assert!(src.contains("fn f(&self) -> _rt::Vec<u8>"), "{src}");
+    assert!(!src.contains("Borrowed"), "{src}");
 }

@@ -168,6 +168,7 @@ impl WorldGenerator for CSharp {
                 | TypeDefKind::Enum(_)
                 | TypeDefKind::Flags(_)
                 | TypeDefKind::Resource
+                | TypeDefKind::Borrow(_)
                 | TypeDefKind::Unknown => false,
             }
         });

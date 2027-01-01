@@ -18,27 +18,38 @@ const SHM: &str = "
         record block-layout { size: bytes, valid: bytes, alignment: bytes, prefer-attach: bool }
         resource memory-block {
             constructor(size: bytes);
-            clone: func() -> memory-block;
             attach: func(opt: attach-options) -> result<memory-area, error>;
             detach: func(consumed: bytes);
             detach-checked: func(consumed: bytes, schema: list<u8>) -> result<_, error>;
             is-checked: func(schema: list<u8>) -> bool;
             minimum-size: func() -> bytes;
             add-storage: static func(buffer: memory-area) -> result<_, error>;
-            lease: func() -> result<memory-block, error>;
+            lease: func() -> result<lease, error>;
             layout: func() -> block-layout;
             released: async func();
             read: func(dest: memory-area) -> result<_, error>;
+            clear: func() -> result<_, error>;
         }
-        variant returned { in-place, other(memory-block), overflow(bytes) }
+        resource lease {
+            clone: func() -> lease;
+            attach: func() -> result<memory-area, error>;
+            detach: func();
+            read: func(dest: memory-area) -> result<_, error>;
+            is-checked: func(schema: list<u8>) -> bool;
+            minimum-size: func() -> bytes;
+            layout: func() -> block-layout;
+        }
+        record overflow { unused: memory-block, required: bytes }
+        type returned = result<memory-block, overflow>;
     }
     interface pub-sub {
-        use exchange.{memory-block, bytes, error};
+        use exchange.{memory-block, lease, bytes, error};
         resource publisher {
             constructor(elements: u32, element-size: bytes);
-            get-stream: func(queue: u32) -> stream<memory-block>;
+            get-stream: func(queue: u32) -> stream<lease>;
             allocate: async func() -> memory-block;
             publish: async func(value: memory-block) -> result<_, error>;
+            forward: async func(value: lease);
         }
     }
 ";
@@ -96,16 +107,16 @@ fn signatures_cpp() {
         &src,
         &[
             &format!(
-                "std::expected<{shm}::Block<{result}>, wit::shm::CallError> \
+                "std::expected<{shm}::Owned<{result}>, wit::shm::CallError> \
                  F(const {shm}::Block<wit::flat::List<{item}>> & l, uint32_t n, \
-                 {shm}::Buffer & result_buffer);"
+                 {shm}::Pool & result_buffer);"
             ),
             &format!(
                 "std::expected<{shm}::Reply<{result}>, wit::shm::CallError> \
                  F({shm}::Input<wit::flat::List<{item}>> l, uint32_t n, \
                  {shm}::Output<{result}> result_buffer);"
             ),
-            &format!("wit::Task<std::expected<{shm}::Block<{item}>, wit::shm::CallError>> G("),
+            &format!("wit::Task<std::expected<{shm}::Owned<{item}>, wit::shm::CallError>> G("),
             "std::optional<uint32_t> Unchanged(uint32_t n, ",
             "wit::flat::Result<void, void> done;",
         ],
@@ -120,9 +131,10 @@ fn signatures_c() {
     assert_contains(
         &src,
         &[
-            "// The result is a block containing a `w_flat_result_list_string_string_t` \
+            "// The result is a block containing a `w_flat_result_list_string_string_t`, \
+             in exchange for `result_buffer` \
              extern void a_b_i_f(w_flat_list_a_b_i_1_0_0_item_borrow_t l, uint32_t n, \
-             a_b_i_borrow_memory_block_t result_buffer, a_b_i_returned_t *ret);",
+             a_b_i_own_memory_block_t result_buffer, a_b_i_returned_t *ret);",
             "void exports_a_b_i_f(w_flat_list_a_b_i_1_0_0_item_borrow_t l, uint32_t n, ",
             // more than four parameters are passed in a struct
             "typedef struct a_b_i_h_args { w_flat_string_borrow_t a; uint32_t b; \
@@ -199,6 +211,7 @@ fn compile_for_wasm() {
     compile_wit_for_wasm(TOPICS, "_topics");
     compile_wit_for_wasm(ROOT, "_root");
     compile_wit_for_wasm(NESTED, "_nested");
+    compile_wit_for_wasm(BORROWED, "_borrowed");
 }
 
 fn compile_wit_for_wasm(wit: &str, suffix: &str) {
@@ -253,6 +266,7 @@ fn compile_symmetric() {
     let root = ROOT.replace("export both:", "export second:");
     compile_wit_symmetric(&root, "_root");
     compile_wit_symmetric(NESTED, "_nested");
+    compile_wit_symmetric(BORROWED, "_borrowed");
 }
 
 fn compile_wit_symmetric(wit: &str, suffix: &str) {
@@ -406,6 +420,68 @@ fn nested() {
     );
 }
 
+/// Results which stay with the resource, and functions which can't be called a second time
+const BORROWED: &str = "package a:b@1.0.0;
+    interface i {
+        record item { name: string, values: list<f32> }
+        resource r {
+            items: func() -> borrow<list<item>>;
+            name: func(n: u32) -> borrow<string>;
+            merge: func(other: own<r>) -> list<item>;
+            convert: async func(s: stream<string>, n: u32) -> string;
+        }
+        again: func(r: borrow<r>) -> list<item>;
+    }
+    world w { import i; export i; }";
+
+#[test]
+fn borrowed_results() {
+    let files = generate(cpp("all"), SHM, BORROWED).unwrap();
+    let import = header(&files, "w_cpp.h");
+    let class = header(&files, "exports-a-b-i-R.h");
+    let shm = "::test::shm::exchange";
+    let items = "wit::flat::List<::flat_types::a_b_i_1_0_0::Item>";
+    assert_contains(
+        &import,
+        &[
+            &format!("{shm}::Borrowed<{items}> Items() const;"),
+            &format!("{shm}::Borrowed<wit::flat::String> Name(uint32_t n) const;"),
+        ],
+    );
+    assert_contains(
+        &class,
+        &[
+            &format!("{shm}::Block<{items}> Items();"),
+            // this can't ask for a larger buffer
+            &format!("std::expected<{shm}::Owned<{items}>, wit::shm::CallError> Merge("),
+        ],
+    );
+    assert_contains(
+        &import,
+        &[&format!(
+            "std::expected<{shm}::Reply<{items}>, wit::shm::CallError> Again("
+        )],
+    );
+    let source = header(&files, "w.cpp");
+    // `again` is the only call which can be repeated
+    assert_eq!(source.matches("for (;;)").count(), 1, "{source}");
+
+    let src = header(
+        &generate(c_opts("all").build(), SHM, BORROWED).unwrap(),
+        "w.h",
+    );
+    assert_contains(
+        &src,
+        &[
+            "extern a_b_i_own_lease_t a_b_i_method_r_items(a_b_i_borrow_r_t self);",
+            "a_b_i_own_memory_block_t a_b_i_method_r_merge(a_b_i_borrow_r_t self, \
+             a_b_i_own_r_t other, a_b_i_own_memory_block_t result_buffer);",
+            "extern void a_b_i_again(a_b_i_borrow_r_t r, a_b_i_own_memory_block_t result_buffer, \
+             a_b_i_returned_t *ret);",
+        ],
+    );
+}
+
 /// Constructors, and functions directly inside of the world
 const ROOT: &str = "package a:b@1.0.0;
     interface i {
@@ -469,8 +545,8 @@ fn streams() {
         &[
             "// Each element of `s` is a block containing a `w_flat_string_t` \
              // Each element of the stream is a block containing a `w_flat_list_u8_t` \
-             extern a_b_i_stream_own_memory_block_t a_b_i_f(a_b_i_stream_own_memory_block_t s);",
-            "w_flat_string_block_t w_flat_string_from_memory_block(",
+             extern a_b_i_stream_own_lease_t a_b_i_f(a_b_i_stream_own_lease_t s);",
+            "w_flat_string_block_t w_flat_string_from_lease(",
         ],
     );
 }
@@ -501,7 +577,7 @@ fn topics() {
         &src,
         &[
             "w_subtask_status_t w_flat_string_topic_send(w_flat_string_topic_t topic, \
-             w_flat_string_block_t block, test_shm_pub_sub_result_void_error_t *result);",
+             w_flat_string_owned_t value, test_shm_pub_sub_result_void_error_t *result);",
         ],
     );
     // neither without the interface, nor without a stream

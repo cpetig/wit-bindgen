@@ -37,6 +37,10 @@ impl Opts {
 }
 
 impl WorldGenerator for Markdown {
+    fn supports_borrowed_values(&self) -> bool {
+        true
+    }
+
     fn preprocess(&mut self, resolve: &Resolve, world: WorldId) -> Result<()> {
         self.sizes.fill(resolve, world)?;
 
@@ -434,6 +438,11 @@ impl InterfaceGenerator<'_> {
                     TypeDefKind::Handle(Handle::Borrow(ty)) => {
                         self.push_str("borrow<");
                         self.print_ty(&Type::Id(*ty));
+                        self.push_str(">");
+                    }
+                    TypeDefKind::Borrow(ty) => {
+                        self.push_str("borrow<");
+                        self.print_ty(ty);
                         self.push_str(">");
                     }
                     TypeDefKind::Unknown => unreachable!(),

@@ -379,8 +379,9 @@ pub struct Opts {
     /// - `foo:bar/baz` - all functions of this interface
     /// - `foo:bar/baz#func` - only this function
     ///
-    /// The caller lends a buffer for the result, and the callee is free to
-    /// return a different block.
+    /// The caller hands over an empty buffer for the result (from a pool), and
+    /// the callee is free to return a different one, or to ask for a larger
+    /// one. A method returning `borrow<T>` lends a value of its resource.
     ///
     /// This changes the component level type of these functions, so both sides
     /// need to select the same ones. The WIT package `test:shm` has to be
@@ -1417,6 +1418,7 @@ impl WorldGenerator for RustWasm {
                 | TypeDefKind::Enum(_)
                 | TypeDefKind::Flags(_)
                 | TypeDefKind::Resource
+                | TypeDefKind::Borrow(_)
                 | TypeDefKind::Unknown => false,
             }
         });

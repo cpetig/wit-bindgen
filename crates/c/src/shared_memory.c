@@ -112,7 +112,12 @@ static bool $w_flat_string_check($w_shm_checker_t *checker, const uint8_t *p) {
 // enough (`add-storage`), the linear memory grows, bypassing the allocator. The host uses it again
 // after `detach`, so this ends once there is room for all simultaneous attachments.
 //
-// `address` is a resource only to get its size right, the handle is the address itself.
+// `address` is a resource only to get its size right, the handle is the address itself. This is
+// correct for wasm32 and the symmetric ABI, but handles are still 32 bits wide with a 64 bit memory.
+#ifdef __wasm__
+_Static_assert(sizeof($HANDLE) >= sizeof(void *),
+               "shared memory doesn't support wasm64: a handle can't contain an address");
+#endif
 static $w_shm_status_t $w_shm_grow(uint32_t size) {
 #ifdef __wasm__
   const size_t page = 65536;

@@ -255,6 +255,51 @@ fn compile_wit_for_wasm(wit: &str, suffix: &str) {
     }
 }
 
+/// A handle is too small for an address in a 64 bit memory. This has to be an error: the casts
+/// are explicit, so the compiler doesn't warn.
+#[test]
+fn refuse_wasm64() {
+    let Some(sdk) = std::env::var_os("WASI_SDK_PATH").map(PathBuf::from) else {
+        eprintln!("skipped: WASI_SDK_PATH isn't set");
+        return;
+    };
+    let include = sdk.join("share/wasi-sysroot/include/wasm32-wasip2");
+    for (name, source, generator) in [
+        ("cpp", "w.cpp", cpp("all")),
+        ("c", "w.c", c_opts("all").build()),
+    ] {
+        let dir = temp_dir(&format!("shared_memory_wasm64_{name}"));
+        write(&generate(generator, SHM, WIT).unwrap(), &dir);
+        for (target, accepted) in [("wasm32", true), ("wasm64", false)] {
+            // there is no C library for wasm64, the headers are sufficient
+            let mut command = Command::new(sdk.join("bin/clang"));
+            command.args(["-fsyntax-only", "-w", "-D__wasi__"]);
+            command.arg(format!("--target={target}-unknown-unknown"));
+            if name == "cpp" {
+                command.args(["-std=c++20", "-fno-exceptions", "-isystem"]);
+                command.arg(include.join("c++/v1")).arg("-I");
+                command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("test_headers"));
+            }
+            let output = command
+                .arg("-isystem")
+                .arg(&include)
+                .arg(dir.join(source))
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                accepted,
+                "{name} {target}\n{errors}"
+            );
+            assert!(
+                accepted || errors.contains("a handle can't contain an address"),
+                "{name} {target}\n{errors}"
+            );
+        }
+    }
+}
+
 /// The native variant: handles are pointers, but the layout of the data doesn't change. The calls
 /// are tested by the `typed` example of <https://github.com/cpetig/wasm-shm-test>.
 #[test]

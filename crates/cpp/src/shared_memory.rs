@@ -131,6 +131,12 @@ impl Cpp {
                 using ResourceBase = wit::ResourceImportBase;
                 using Returned = std::expected<MemoryBlock, Overflow>;
                 };
+                #ifdef __wasm__
+                // The handle of an address is the address itself. This is correct for wasm32 and the
+                // symmetric ABI, but handles are still 32 bits wide with a 64 bit memory.
+                static_assert(sizeof(std::declval<exchange::Address &>().into_handle()) >= sizeof(void *),
+                \"shared memory doesn't support wasm64: a handle can't contain an address\");
+                #endif
                 using Buffer = wit::shm::Buffer<SharedMemoryTypes>;
                 using Pool = wit::shm::Pool<SharedMemoryTypes>;
                 using CallError = wit::shm::CallError;
